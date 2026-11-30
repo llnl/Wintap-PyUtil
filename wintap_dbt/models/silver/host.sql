@@ -1,6 +1,7 @@
 select
     hostname,
     list_sort(list(distinct agentid)) agent_ids,
+    count(distinct agentid) num_agent_id,
     any_value('windows') os_family,
     {{ unix_or_timestamp_expr('min(eventtime)') }} first_seen,
     {{ unix_or_timestamp_expr('max(eventtime)') }} last_seen,

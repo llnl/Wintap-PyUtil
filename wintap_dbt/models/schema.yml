@@ -62,6 +62,20 @@ models:
       - name: hostname
         tests:
           - not_null
+      - name: image_selection
+        description: "Evidence role for the paired process image projection: refresh, exec_success, or fallback."
+      - name: image_observation_kind
+        description: "Producer execution-observation kind from the selected image row."
+      - name: image_observation_time_filetime_utc
+        description: "UTC observation FILETIME from the selected image row; distinct from process birth time."
+      - name: image_observation_time_monotonic_nanoseconds
+        description: "Comparable monotonic observation time from the selected image row when provided."
+
+  - name: host
+    description: Host metadata aggregated to one row per hostname.
+    columns:
+      - name: hostname
+        tests: [not_null, unique]
 
   - name: process_net_conn
     description: Connection-level network activity aggregated from network increments.
@@ -114,6 +128,30 @@ models:
           - not_null
           - unique
           - no_forbidden_pid_hash_values
+
+  - name: process_registry_summary
+    description: Registry activity aggregated to one row per process lifetime.
+    columns:
+      - name: pid_hash
+        tests: [not_null, unique, no_forbidden_pid_hash_values]
+
+  - name: process_net_summary
+    description: Network activity aggregated to one row per process lifetime.
+    columns:
+      - name: pid_hash
+        tests: [not_null, unique, no_forbidden_pid_hash_values]
+
+  - name: process_file_summary
+    description: File activity aggregated to one row per process lifetime.
+    columns:
+      - name: pid_hash
+        tests: [not_null, unique, no_forbidden_pid_hash_values]
+
+  - name: process_image_load_summary
+    description: Image-load activity aggregated to one row per process lifetime.
+    columns:
+      - name: pid_hash
+        tests: [not_null, unique, no_forbidden_pid_hash_values]
 
   - name: process_uber_summary
     description: Broad process-centric feature table with optional enrichment columns.
