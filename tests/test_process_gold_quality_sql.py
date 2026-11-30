@@ -55,5 +55,56 @@ def test_network_name_changes_keep_one_lifetime_and_conserve_counters(connection
     connection.execute('create table process_conn_incr as ' + render_network(DBT / 'models/silver/process_conn_incr.sql'))
     connection.execute("insert into process_conn_incr select * replace ('exec-image' as process_name, last_seen+interval '1 second' as last_seen) from process_conn_incr")
     connection.execute('create table process_net_conn as ' + render_network(DBT / 'models/silver/process_net_conn.sql'))
-    result = connection.execute('select count(*),sum(net_total_events),sum(tcp_send_count),sum(net_send_size) from (' + render('process_net_summary') + ')').fetchone()
-    assert result == (1, 14, 14, 200)
+    connection.execute("update process_net_conn set agent_id='other-agent', hostname='other-host' where process_name='exec-image'")
+    result = connection.execute('select count(*),sum(net_total_events),sum(tcp_send_count),sum(net_send_size),max(num_agent_id),max(num_hostname),max(num_process_name) from (' + render('process_net_summary') + ')').fetchone()
+    assert result == (1, 14, 14, 200, 2, 2, 2)
+
+
+def test_all_activity_summaries_collapse_metadata_variants_to_pid_hash():
+    with duckdb.connect(':memory:') as c:
+        c.execute("""create table process_file as select
+          'agent-a' agent_id, 'host-a' hostname, 'first-image' process_name,
+          'same-hash' pid_hash, 42 os_pid, 'Read' activity_type, 100::bigint bytes_requested,
+          2::bigint event_count, 1 num_raw_rows, 'file-a' file_hash, '/a' filename,
+          timestamp '2026-10-23' first_seen, timestamp '2026-10-23' last_seen
+          union all select 'agent-b','host-b','second-image','same-hash',43,'Write',
+          200::bigint,3::bigint,1,'file-b','/b',timestamp '2026-10-24',timestamp '2026-10-24'""")
+        file_summary = render_network(DBT / 'models/gold/process_file_summary.sql')
+        file_row = c.execute('select count(*),sum(Read_Events),sum(Write_Events),max(num_agent_id),max(num_hostname),max(num_os_pid),max(num_process_name) from (' + file_summary + ')').fetchone()
+        assert file_row == (1, 2, 3, 2, 2, 2, 2)
+
+        c.execute("""create table process_registry as select
+          'agent-a' agent_id, 'host-a' hostname, 'same-hash' pid_hash, 42 os_pid,
+          'first-image' process_name, 'READ' activity_type, 2::bigint event_count,
+          timestamp '2026-10-23' first_seen, timestamp '2026-10-23' last_seen
+          union all select 'agent-b','host-b','same-hash',43,'second-image','WRITE',
+          3::bigint,timestamp '2026-10-24',timestamp '2026-10-24'""")
+        registry_summary = render_network(DBT / 'models/gold/process_registry_summary.sql')
+        registry_row = c.execute('select count(*),sum(total_activity_types),max(num_agent_id),max(num_hostname),max(num_os_pid),max(num_process_name) from (' + registry_summary + ')').fetchone()
+        assert registry_row == (1, 5, 2, 2, 2, 2)
+
+        c.execute("""create table process_image_load as select
+          'agent-a' agent_id, 'host-a' hostname, 'same-hash' pid_hash, 42 os_pid,
+          'Unknown' process_name, '/a.dll' filename, 1 num_load, 0 num_unload,
+          timestamp '2026-10-23' first_seen, timestamp '2026-10-23' last_seen
+          union all select 'agent-b','host-b','same-hash',43,'svchost.exe','/b.dll',
+          1,0,timestamp '2026-10-24',timestamp '2026-10-24'""")
+        image_summary = render_network(DBT / 'models/gold/process_image_load_summary.sql')
+        image_row = c.execute('select count(*),max(len(dlls)),sum(num_load),sum(num_unload),max(num_agent_id),max(num_hostname),max(num_os_pid),max(num_process_name) from (' + image_summary + ')').fetchone()
+        assert image_row == (1, 2, 2, 0, 2, 2, 2, 2)
+
+
+def test_host_summary_collapses_metadata_variants_to_hostname():
+    from .test_network_activity_sql import render as render_sql
+
+    with duckdb.connect(':memory:') as c:
+        c.execute("""create table stg_raw_host as select
+          'host' hostname, 'agent-a' agentid, 'Windows' os, 'version-a' osversion,
+          'x64' arch, 4 processorcount, 2000 processorspeed, true hasbattery,
+          'domain-a' "domain", 2 domainrole, 1700000000 eventtime, 1699990000 lastboot,
+          'sensor-a' wintapversion, 'etl-a' etlversion
+          union all select 'host','agent-b','Windows','version-b','x64',4,2000,true,
+          'domain-b',2,1700000100,1699990000,'sensor-a','etl-a'""")
+        sql = render_sql(DBT / 'models/silver/host.sql')
+        row = c.execute('select count(*),max(num_agent_id),max(num_os_version),max(num_ad_domain),len(max(agent_ids)) from (' + sql + ')').fetchone()
+        assert row == (1, 2, 2, 2, 2)
