@@ -3,14 +3,14 @@
     {{ var('dataset') }}
 {%- endmacro %}
 
-{# Return the dataset root that contains canonical raw_sensor parquet input. #}
+{# Return the configured parent for raw_sensor or the default compacted sibling. #}
 {% macro raw_sensor_dataset_path() -%}
     {{ var('raw_sensor_dataset').rstrip('/') }}
 {%- endmacro %}
 
-{# Build the canonical raw_sensor directory for one event type. #}
+{# Return one selected-contract event directory. #}
 {% macro raw_sensor_path(event_type) -%}
-    {{ raw_sensor_dataset_path() }}/raw_sensor/{{ event_type }}
+    {{ selected_event_path(event_type) }}
 {%- endmacro %}
 
 {# Direct compacted event root; default is a sibling of raw_sensor. #}
@@ -18,37 +18,41 @@
     {{ return(var('compacted_root', '').rstrip('/') or raw_sensor_dataset_path() ~ '/compacted') }}
 {%- endmacro %}
 
-{# Whether the optional compactor output should participate in this DBT run. #}
-{% macro include_compacted_input() -%}
-    {%- set value = env_var('WINTAP_DBT_INCLUDE_COMPACTED', 'true') | lower | trim -%}
-    {%- if value not in ['1', 'true', 'yes', 'on', '0', 'false', 'no', 'off'] -%}
-        {{ exceptions.raise_compiler_error('WINTAP_DBT_INCLUDE_COMPACTED must be true or false') }}
+{# One explicit input contract per DBT invocation: raw OR compacted. #}
+{% macro input_mode() -%}
+    {%- set value = env_var('WINTAP_DBT_INPUT_MODE', '') | lower | trim -%}
+    {%- if value not in ['raw', 'compacted'] -%}
+        {{ exceptions.raise_compiler_error('WINTAP_DBT_INPUT_MODE must be explicitly set to raw or compacted') }}
     {%- endif -%}
-    {{ return(value in ['1', 'true', 'yes', 'on']) }}
+    {{ return(value) }}
 {%- endmacro %}
 
-{# Resolve active roots before S3 setup; disabled metrics are not an input. #}
+{% macro selected_input_root() -%}
+    {%- if input_mode() == 'compacted' -%}
+        {%- set compacted = compacted_root_path().rstrip('/') -%}
+        {%- set raw_root = raw_sensor_dataset_path().rstrip('/') ~ '/raw_sensor' -%}
+        {%- if compacted == raw_root or compacted.startswith(raw_root ~ '/') or raw_root.startswith(compacted ~ '/') -%}
+            {{ exceptions.raise_compiler_error('Compacted root must be separate from the raw_sensor root') }}
+        {%- endif -%}
+        {{ return(compacted_root_path()) }}
+    {%- endif -%}
+    {{ return(raw_sensor_dataset_path() ~ '/raw_sensor') }}
+{%- endmacro %}
+
+{% macro selected_event_path(event_type) -%}
+    {{ return(selected_input_root() ~ '/' ~ event_type) }}
+{%- endmacro %}
+
+{# Resolve only the selected input root before S3 setup. #}
 {% macro active_input_roots() -%}
-    {% set roots = [raw_sensor_dataset_path() ~ '/raw_sensor'] %}
-    {% if include_compacted_input() %}
-        {% do roots.append(compacted_root_path()) %}
-    {% endif %}
-    {% set entity = env_var('WINTAP_DBT_PROCESS_ENTITY_ROOT', '').rstrip('/') %}
-    {% if entity %}
-        {% do roots.extend([entity, processing_metrics_root()]) %}
-    {% endif %}
-    {{ return(roots) }}
+    {{ return([selected_input_root()]) }}
 {%- endmacro %}
 
 {% macro raw_event_input_paths(event_type) -%}
-    {% set paths = [raw_sensor_path(event_type)] %}
-    {% if include_compacted_input() %}
-        {% do paths.append(compacted_root_path() ~ '/' ~ event_type) %}
-    {% endif %}
-    {{ return(paths) }}
+    {{ return([selected_event_path(event_type)]) }}
 {%- endmacro %}
 
-{# Build a recursive parquet glob for one raw_sensor event type. #}
+{# Build a recursive parquet glob for one selected event type. #}
 {% macro raw_sensor_glob(event_type) -%}
     {{ raw_sensor_path(event_type) }}/**/*.parquet
 {%- endmacro %}
@@ -89,6 +93,11 @@
     {{ return((var('start_hour') | string | trim) != '' or (var('end_hour') | string | trim) != '') }}
 {%- endmacro %}
 
+{% macro compacted_window_validated() -%}
+    {%- set value = env_var('WINTAP_DBT_COMPACTED_WINDOW_VALIDATED', '') | lower | trim -%}
+    {{ return(value in ['1', 'true', 'yes', 'on']) }}
+{%- endmacro %}
+
 {# Return the inclusive lower hour bound for partition filtering. #}
 {% macro start_hour_pk() -%}
     {{ return(normalized_hour(var('start_hour'), '00')) }}
@@ -127,7 +136,7 @@
     {{ return(ns.globs) }}
 {%- endmacro %}
 
-{# Scan both stores with UNION ALL semantics; no overlap suppression. #}
+{# Expand only the selected root; no raw/compacted fallback or mixing. #}
 {% macro raw_sensor_partition_globs(event_type) -%}
     {%- set ns = namespace(globs=[]) -%}
     {%- for event_path in raw_event_input_paths(event_type) -%}
@@ -136,61 +145,91 @@
     {{ return(ns.globs) }}
 {%- endmacro %}
 
+{% macro compacted_window_globs() -%}
+    {%- set root = compacted_root_path() -%}
+    {%- set catalog = compacted_contract_catalog() -%}
+    {%- set ns = namespace(globs=[]) -%}
+    {%- for family in catalog['families'].keys() | list -%}
+        {%- for day_pk in requested_day_pks() -%}
+            {%- set day_start_hour = start_hour_pk() if day_pk == var('start_day') else '00' -%}
+            {%- set day_end_hour = end_hour_pk() if day_pk == var('end_day') else '23' -%}
+            {%- for hour_int in range(day_start_hour | int, (day_end_hour | int) + 1) -%}
+                {% do ns.globs.append(root ~ '/' ~ family ~ '/dayPK=' ~ day_pk ~ '/hourPK=' ~ ('%02d' % hour_int) ~ '/**/*.parquet') %}
+            {%- endfor -%}
+        {%- endfor -%}
+    {%- endfor -%}
+    {{ return(ns.globs) }}
+{%- endmacro %}
+
+{# Enumerate only selected day/hour partitions, including unknown family roots. #}
+{% macro compacted_selected_window_globs() -%}
+    {%- set ns = namespace(globs=[]) -%}
+    {%- for day_pk in requested_day_pks() -%}
+        {%- set day_start_hour = start_hour_pk() if day_pk == var('start_day') else '00' -%}
+        {%- set day_end_hour = end_hour_pk() if day_pk == var('end_day') else '23' -%}
+        {%- for hour_int in range(day_start_hour | int, (day_end_hour | int) + 1) -%}
+            {% do ns.globs.append(compacted_root_path() ~ '/*/dayPK=' ~ day_pk ~ '/hourPK=' ~ ('%02d' % hour_int) ~ '/**/*.parquet') %}
+        {%- endfor -%}
+    {%- endfor -%}
+    {{ return(ns.globs) }}
+{%- endmacro %}
+
+{% macro compacted_selected_family_globs(event_type) -%}
+    {%- set ns = namespace(globs=[]) -%}
+    {%- if event_type not in compacted_contract_catalog()['families'] -%}
+        {{ exceptions.raise_compiler_error('Unknown compacted v1 family: ' ~ event_type) }}
+    {%- endif -%}
+    {%- for day_pk in requested_day_pks() -%}
+        {%- set day_start_hour = start_hour_pk() if day_pk == var('start_day') else '00' -%}
+        {%- set day_end_hour = end_hour_pk() if day_pk == var('end_day') else '23' -%}
+        {%- for hour_int in range(day_start_hour | int, (day_end_hour | int) + 1) -%}
+            {% do ns.globs.append(compacted_root_path() ~ '/' ~ event_type ~ '/dayPK=' ~ day_pk ~ '/hourPK=' ~ ('%02d' % hour_int) ~ '/**/*.parquet') %}
+        {%- endfor -%}
+    {%- endfor -%}
+    {{ return(ns.globs) }}
+{%- endmacro %}
+
+{% macro all_event_globs(event_type) -%}
+    {{ return([selected_event_path(event_type) ~ '/**/*.parquet']) }}
+{%- endmacro %}
+
 {# Keep only requested globs that currently contain at least one file. #}
 {% macro matching_raw_sensor_partition_globs(event_type) -%}
-    {%- set requested_globs = raw_sensor_partition_globs(event_type) -%}
+    {%- set requested_globs =
+        compacted_family_partition_globs(event_type)
+        if input_mode() == 'compacted'
+        else raw_sensor_partition_globs(event_type)
+    -%}
     {%- if not execute -%}
         {{ return(requested_globs) }}
     {%- endif -%}
 
     {%- set ns = namespace(existing_globs=[]) -%}
-    {%- if env_var('WINTAP_DBT_FAST_SOURCE_DISCOVERY', 'false') | lower in ['1', 'true', 'yes', 'on'] -%}
-        {#
-           Direct raw-only builds can use one recursive discovery per active
-           root.  The normal route retains partition-scoped LIST requests for
-           least-privilege S3 policies.  Final scans remain partition-scoped
-           in both modes.
-        #}
-        {%- set discovery_globs = [] -%}
-        {%- for event_path in raw_event_input_paths(event_type) -%}
-            {% do discovery_globs.append(event_path ~ '/**/*.parquet') %}
-        {%- endfor -%}
-        {%- set discovery_sql -%}
-            select file from glob({{ raw_globs_sql(discovery_globs) }})
+    {%- for glob_path in requested_globs -%}
+        {%- set sql -%}
+            select count(*) as num_files
+            from glob('{{ glob_path | replace("'", "''") }}')
         {%- endset -%}
-        {%- set discovered_files = run_query(discovery_sql) -%}
-        {%- set files = [] -%}
-        {%- if discovered_files is not none -%}
-            {%- for row in discovered_files.rows -%}
-                {% do files.append(row[0]) %}
-            {%- endfor -%}
+        {%- set results = run_query(sql) -%}
+        {%- if results is not none and results|length > 0 and results.columns[0].values()[0] > 0 -%}
+            {% do ns.existing_globs.append(glob_path) %}
         {%- endif -%}
-        {%- for glob_path in requested_globs -%}
-            {%- set partition_prefix = glob_path | replace('/**/*.parquet', '') ~ '/' -%}
-            {%- set match = namespace(found=false) -%}
-            {%- for file_path in files -%}
-                {%- if file_path.startswith(partition_prefix) -%}
-                    {%- set match.found = true -%}
-                {%- endif -%}
-            {%- endfor -%}
-            {%- if match.found -%}
-                {% do ns.existing_globs.append(glob_path) %}
-            {%- endif -%}
-        {%- endfor -%}
-    {%- else -%}
-        {%- for glob_path in requested_globs -%}
-            {%- set sql -%}
-                select count(*) as num_files
-                from glob('{{ glob_path | replace("'", "''") }}')
-            {%- endset -%}
-            {%- set results = run_query(sql) -%}
-            {%- if results is not none and results|length > 0 and results.columns[0].values()[0] > 0 -%}
-                {% do ns.existing_globs.append(glob_path) %}
-            {%- endif -%}
-        {%- endfor -%}
-    {%- endif -%}
+    {%- endfor -%}
 
     {{ return(ns.existing_globs) }}
+{%- endmacro %}
+
+{% macro compacted_family_partition_globs(event_type) -%}
+    {%- set root = selected_event_path(event_type) -%}
+    {%- set ns = namespace(globs=[]) -%}
+    {%- for day_pk in requested_day_pks() -%}
+        {%- set day_start_hour = start_hour_pk() if day_pk == var('start_day') else '00' -%}
+        {%- set day_end_hour = end_hour_pk() if day_pk == var('end_day') else '23' -%}
+        {%- for hour_int in range(day_start_hour | int, (day_end_hour | int) + 1) -%}
+            {% do ns.globs.append(root ~ '/dayPK=' ~ day_pk ~ '/hourPK=' ~ ('%02d' % hour_int) ~ '/**/*.parquet') %}
+        {%- endfor -%}
+    {%- endfor -%}
+    {{ return(ns.globs) }}
 {%- endmacro %}
 
 {# Prefer existing globs at runtime, but fall back to requested globs for compilation. #}
@@ -220,7 +259,7 @@
     {{ raw_globs_sql(raw_sensor_partition_globs_for_scan(event_type)) }}
 {%- endmacro %}
 
-{# Build a day-only partition predicate for already-scanned raw rows. #}
+{# Build a day-only partition predicate for already-scanned selected rows. #}
 {% macro day_filter(alias='') -%}
     {%- set prefix = alias ~ '.' if alias else '' -%}
     cast({{ prefix }}dayPK as bigint) between {{ var('start_day') }} and {{ var('end_day') }}

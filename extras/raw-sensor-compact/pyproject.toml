@@ -18,7 +18,6 @@ dev = ["pytest>=8,<10", "ruff>=0.14,<1"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["s3: opt-in isolated S3 transport tests"]
 
 [tool.ruff]
 target-version = "py311"

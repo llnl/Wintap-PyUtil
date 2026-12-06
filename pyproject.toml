@@ -3,7 +3,7 @@ name = "wintappy"
 dynamic = ["version"]
 description = "Python and DuckDB utilities for processing Wintap/Lintap telemetry data"
 readme = "README.md"
-requires-python = ">=3.10,<3.13"
+requires-python = ">=3.11,<3.13"
 license = { text = "MIT" }
 authors = [
   { name = "LLNL", email = "grantj@llnl.gov" }
@@ -12,7 +12,7 @@ dependencies = [
   "altair",
   "boto3",
   "dbt-duckdb>=1.9,<1.10",
-  "duckdb==1.5.6",
+  "duckdb==2.0.0",
   "dynaconf",
   "fsspec",
   "gitpython",

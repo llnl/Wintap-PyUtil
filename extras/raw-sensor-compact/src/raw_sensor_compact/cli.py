@@ -1,678 +1,385 @@
-"""Plan, merge absent destination hours, and verify partition row totals."""
+"""Fixed-contract local or direct-S3 family/hour compactor."""
+
+from __future__ import annotations
 
 import argparse
 import json
 import sys
-import uuid
-from datetime import datetime, timedelta, timezone
-from time import monotonic
+import time
+from datetime import timedelta
+from pathlib import Path
 
-from .compaction import process_hours, reconcile_deletions
-from .config import CompactionError, Dataset, Limits, hour_window, separate_roots
-from .engine import connection, validate_counts
-from .entities import DEFAULT_IDENTITY_MAX_RATIO, EntityLimits, host_name
-from .entity_store import EntityStore, entity_inventory, update_entities
-from .inventory import Store, discover, recheck
-from .phase_evidence import (
-    RunEvidence,
-    load_archive,
-    local_directory,
-    migration_complete,
-    run_identity,
-    verify_migrations,
+import duckdb
+
+from .config import CompactionError, separate_roots, utc_hour
+from .contracts import FAMILIES
+from .local_compaction import compact_local_hour
+from .s3_compaction import (
+    TaskLimits,
+    append_jsonl,
+    compact_s3_hour,
+    s3_roots_separate,
+    s3_session,
 )
-from .processing_metrics import ProcessingMetricsStore, metric_rows
-from .storage import S3Settings, open_s3
 
 
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__)
-    commands = result.add_subparsers(dest="command", required=True)
-    for name in (
-        "plan",
-        "compact",
-        "verify",
-        "reconcile-delete",
-        "entities-init",
-        "entities-replay",
-        "entities-verify",
-        "checkpoints-repair",
-        "deletions-repair",
-    ):
-        command = commands.add_parser(name)
-        command.add_argument(
-            "--source-root",
-            required=True,
-            help="Direct event root, e.g. s3://bucket/lintap/raw_sensor",
-        )
-        command.add_argument(
-            "--destination-root",
-            required=True,
-            help="Direct event root, e.g. s3://bucket/lintap/compacted",
-        )
-        if name == "compact":
-            command.add_argument("--target-size-bytes", type=int, required=True)
-            command.add_argument(
-                "--delete-source",
-                action="store_true",
-                help="After validation, delete the closed source event/hour prefix",
-            )
-            command.add_argument(
-                "--grace-minutes",
-                type=int,
-                default=10,
-                help="Minimum age after hour end for deletion (default 10; minimum 5)",
-            )
-        if name in {"compact", "reconcile-delete", "deletions-repair"}:
-            command.add_argument(
-                "--delete-confirm-attempts",
-                type=int,
-                default=5,
-                help="Post-delete empty-list confirmations (default 5)",
-            )
-            command.add_argument(
-                "--delete-confirm-initial-delay-seconds",
-                type=float,
-                default=1.0,
-                help="Initial post-delete confirmation delay (default 1 second)",
-            )
-        if name == "reconcile-delete":
-            command.add_argument(
-                "--grace-minutes",
-                type=int,
-                default=10,
-                help="Minimum age after hour end for deletion (default 10; minimum 5)",
-            )
-            command.add_argument(
-                "--confirm-delete",
-                action="store_true",
-                help="Explicitly authorize deletion after output validation",
-            )
-        command.add_argument("--start-hour", required=True)
-        command.add_argument("--end-hour", required=True)
-        command.add_argument(
-            "--run-id", help="Stable 32-character lowercase hex CLI identity"
-        )
-        command.add_argument(
-            "--coordinator-run-id", help="Independent coordinator run identity"
-        )
-        command.add_argument(
-            "--run-evidence-directory",
-            help="Separate server-local immutable run archive",
-        )
-        if name in {"checkpoints-repair", "deletions-repair"}:
-            command.add_argument("--repair-run-id", required=True)
-            command.add_argument(
-                "--confirm-repair",
-                action="store_true",
-                help="Confirm all readers/writers are excluded for repair",
-            )
-            command.add_argument(
-                "--confirm-replace-checkpoints",
-                action="store_true",
-                help="Explicitly replace conflicting coverage; archive its disposition",
-            )
-        command.add_argument("--event-type", action="append", default=[])
-        command.add_argument("--profile")
-        command.add_argument("--region")
-        command.add_argument("--endpoint-url")
-        command.add_argument("--extension-directory")
-        command.add_argument("--threads", type=int, default=2)
-        command.add_argument("--memory-limit", default="1GB")
-        command.add_argument("--max-temp-size", default="1GB")
-        command.add_argument("--temp-directory")
-        command.add_argument("--timeout", type=float, default=300)
-        command.add_argument("--max-files", type=int, default=10_000)
-        command.add_argument("--max-hours", type=int, default=24)
-        command.add_argument("--process-entity-root")
-        command.add_argument(
-            "--processing-metrics-root",
-            help="Sibling Parquet root for hourly processing metrics/checkpoints",
-        )
-        command.add_argument("--entity-host", action="append", default=[])
-        command.add_argument("--entity-namespace")
-        command.add_argument(
-            "--unknown-identity-policy",
-            choices=("reject", "quarantine"),
-            default="reject",
-            help=(
-                "How entity mode handles unknown process identities; reject is "
-                "the safe default, quarantine retains explicit non-entity evidence"
-            ),
-        )
-        command.add_argument(
-            "--unknown-identity-max-ratio",
-            type=float,
-            default=DEFAULT_IDENTITY_MAX_RATIO,
-            help=(
-                "Maximum per-hour fraction of process rows that may be "
-                "quarantined (default 0.05)"
-            ),
-        )
-        command.add_argument("--max-entity-rows", type=int, default=1_000_000)
-        command.add_argument("--max-entity-bytes", type=int, default=256 * 1024 * 1024)
-        if name == "entities-init":
-            command.add_argument("--allow-empty-host", action="store_true")
-            command.add_argument(
-                "--resume-init",
-                action="store_true",
-                help=(
-                    "Explicitly resume partial initialization; validate existing hosts"
-                ),
-            )
+    result.add_argument(
+        "--source-root",
+        required=True,
+        help="local raw_sensor or s3://bucket/raw_sensor root",
+    )
+    result.add_argument(
+        "--destination-root",
+        required=True,
+        help="separate local or s3://bucket/compacted root",
+    )
+    result.add_argument(
+        "--start", required=True, help="inclusive UTC hour, YYYY-MM-DDTHH:00:00Z"
+    )
+    result.add_argument(
+        "--end", required=True, help="exclusive UTC hour, YYYY-MM-DDTHH:00:00Z"
+    )
+    result.add_argument(
+        "--families",
+        nargs="+",
+        choices=sorted(FAMILIES),
+        required=True,
+        help="one or more fixed-contract event families",
+    )
+    result.add_argument("--target-size-bytes", type=int, default=128 * 1024 * 1024)
+    result.add_argument("--report-jsonl", help="append sanitized per-task results")
+    result.add_argument("--profile", help="AWS shared-config profile; no STS call")
+    result.add_argument("--region")
+    result.add_argument("--max-source-files", type=int)
+    result.add_argument("--max-output-files", type=int)
+    result.add_argument("--max-input-bytes", type=int)
+    result.add_argument("--max-output-bytes", type=int)
+    result.add_argument(
+        "--max-footer-bytes",
+        type=int,
+        default=None,
+        help="cap on bytes returned by boto3 ranged footer GETs (not DuckDB traffic)",
+    )
+    result.add_argument(
+        "--max-list-pages",
+        type=int,
+        default=None,
+        help="per-task boto3 LIST page cap (not DuckDB httpfs listing calls)",
+    )
+    result.add_argument(
+        "--max-task-requests",
+        type=int,
+        default=None,
+        help="per-task boto3 S3 operation cap; excludes DuckDB httpfs requests/retries",
+    )
+    result.add_argument(
+        "--max-task-seconds",
+        type=int,
+        default=None,
+        help=(
+            "per-task deadline; interruption may not cancel an in-flight HTTP "
+            "request immediately"
+        ),
+    )
+    result.add_argument("--threads", type=int, default=2)
+    result.add_argument("--memory-limit")
+    result.add_argument("--temp-directory")
+    result.add_argument("--temp-limit")
+    result.add_argument("--worker-id", help="operator-assigned S3 worker label")
+    result.add_argument("--max-selected-hours", type=int, default=100000)
     return result
 
 
-def run(args) -> tuple[dict, int]:
-    run_id = run_identity(getattr(args, "run_id", None) or uuid.uuid4().hex)
-    coordinator_id = getattr(args, "coordinator_run_id", None) or ""
-    if coordinator_id:
-        run_identity(coordinator_id)
-        if not getattr(args, "run_evidence_directory", None):
-            raise CompactionError("Coordinated runs require --run-evidence-directory")
-    state = {}
-    try:
-        report, code = _run(args, run_id, coordinator_id, state)
-        archive = state.get("archive")
-        if archive:
-            archive.append(
-                "complete" if code == 0 else "blocked",
-                {
-                    "status": report.get("status", ""),
-                    "exit_code": code,
-                    "migration_complete": archive.migration_complete,
-                },
-            )
-            report["phase_evidence"] = archive.summary()
-        else:
-            report["phase_evidence"] = {"migration_complete": False, "archived": False}
-        report.update(run_id=run_id, coordinator_run_id=coordinator_id)
-        return report, code
-    except Exception as error:
-        archive = state.get("archive")
-        if archive:
-            try:
-                archive.append(
-                    "blocked",
-                    {
-                        "message": str(error)
-                        if isinstance(error, CompactionError)
-                        else "Operation failed; details suppressed"
-                    },
-                )
-            except CompactionError:
-                pass  # Archiving failure cannot clear the original uncertainty.
-        if not isinstance(error, CompactionError):
-            error = CompactionError("Operation failed; details suppressed")
-        error.run_id = run_id
-        error.coordinator_run_id = coordinator_id
-        error.phase_evidence = (
-            archive.summary() if archive else {"migration_complete": False}
-        )
-        raise error
-
-
-def _verify_entity_state(conn, source, merged, entities, args, metrics_root):
-    from pathlib import Path
-    from tempfile import TemporaryDirectory
-
-    from .entity_authority import Authority, binding
-
-    report = {"status": "passed", "hosts": []}
-    with TemporaryDirectory(prefix="entity-verify-") as directory:
-        authority = Authority(
-            conn,
-            entities,
-            directory,
-            binding(
-                source,
-                merged,
-                entities,
-                sorted({host_name(h) for h in args.entity_host}),
-                args.unknown_identity_policy,
-                args.unknown_identity_max_ratio,
-                metrics_root.root,
-            ),
-        )
-        hosts = sorted({host_name(h) for h in args.entity_host} | set(authority.hosts))
-        identities, bootstraps = {}, {}
-        for host in sorted({host_name(h) for h in hosts}):
-            path = Path(directory) / "snapshot.parquet"
-            snapshot_identity = entities.read(host, path)
-            if snapshot_identity is None:
-                raise CompactionError("Expected entity snapshot missing")
-            entities.validate_sql(conn, path, host, None)
-            metadata = entities.sql_metadata(conn, path)
-            identities[host] = snapshot_identity
-            bootstraps[host] = metadata["bootstrap_start"]
-            rows = conn.execute(
-                "SELECT count(*) FROM read_parquet(?)", [str(path)]
-            ).fetchone()[0]
-            report["hosts"].append(
-                {
-                    "hostname": host,
-                    "rows": rows,
-                    "metadata": metadata,
-                    "snapshot_sha256": snapshot_identity,
-                }
-            )
-        authority.check(identities, bootstraps)
-        report["generation_id"] = authority.latest["generation_id"]
-        report["authority_sha256"] = authority.identity
-    return report
-
-
-def _run(args, run_id, coordinator_id, state) -> tuple[dict, int]:
-    started = monotonic()
-    limits = Limits(
-        threads=args.threads,
-        memory_limit=args.memory_limit,
-        max_temp_size=args.max_temp_size,
-        temp_directory=args.temp_directory,
-        timeout=args.timeout,
-        max_files=args.max_files,
-        max_hours=args.max_hours,
-    )
-    source = Dataset.parse(args.source_root, event_root=True)
-    destination = Dataset.parse(args.destination_root, event_root=True)
-    separate_roots(source, destination)
-    if args.command == "reconcile-delete" and not args.confirm_delete:
-        raise CompactionError(
-            "Deletion reconciliation requires explicit --confirm-delete"
-        )
-    hours = hour_window(args.start_hour, args.end_hour, max_hours=limits.max_hours)
-    if args.command == "reconcile-delete":
-        if not 5 <= args.grace_minutes <= 1440 or any(
-            h + timedelta(hours=1, minutes=args.grace_minutes)
-            > datetime.now(timezone.utc)
-            for h in hours
-        ):
-            raise CompactionError(
-                "Source deletion requires closed UTC hours past a 5–1440 minute grace"
-            )
-    events = tuple(args.event_type)
-    settings = S3Settings(
-        args.profile, args.region, args.endpoint_url, args.extension_directory
-    )
-    entity_root = (
-        Dataset.parse(args.process_entity_root) if args.process_entity_root else None
-    )
-    if args.command.startswith("entities-") and entity_root is None:
-        raise CompactionError("Entity commands require --process-entity-root")
-    if args.command == "checkpoints-repair" and (
-        entity_root is None
-        or not getattr(args, "run_evidence_directory", None)
-        or not getattr(args, "confirm_repair", False)
-    ):
-        raise CompactionError(
-            "Checkpoint repair requires entity mode, original run evidence "
-            "and explicit --confirm-repair"
-        )
-    if args.command == "deletions-repair" and (
-        not getattr(args, "run_evidence_directory", None)
-        or not args.confirm_repair
-        or not events
-        or list(events) != sorted(set(events))
-        or any(
-            h + timedelta(hours=1, minutes=5) > datetime.now(timezone.utc)
-            for h in hours
-        )
-    ):
-        raise CompactionError(
-            "Deletion repair requires original evidence, explicit events, "
-            "closed hours and --confirm-repair"
-        )
-    if args.processing_metrics_root and entity_root is None:
-        raise CompactionError(
-            "Processing metrics require --process-entity-root; do not run raw-only mode"
-        )
-    if args.command == "compact" and args.target_size_bytes <= 0:
-        raise CompactionError("A positive explicit target-size byte count is required")
-    if entity_root:
-        separate_roots(source, entity_root)
-        separate_roots(destination, entity_root)
-        if not args.entity_namespace or not args.entity_host:
-            raise CompactionError(
-                "Entity mode requires --entity-namespace and --entity-host"
-            )
-    metrics_root = None
-    if entity_root:
-        metrics_root = Dataset.parse(
-            args.processing_metrics_root
-            if args.processing_metrics_root
-            else source.sibling("processing_metrics").root
-        )
-        separate_roots(source, metrics_root)
-        separate_roots(destination, metrics_root)
-        separate_roots(entity_root, metrics_root)
-    archive = None
-    evidence_binding = {
-        "raw_root": source.root,
-        "compacted_root": destination.root,
-        "entity_root": entity_root.root if entity_root else "",
-        "metrics_root": metrics_root.root if metrics_root else "",
-        "namespace": args.entity_namespace or "",
-        "hosts": sorted({host_name(h) for h in args.entity_host})
-        if entity_root
-        else [],
-        "identity_policy": args.unknown_identity_policy,
-        "identity_max_ratio": float(args.unknown_identity_max_ratio),
-        "window_start": args.start_hour,
-        "window_end": args.end_hour,
-        "event_types": sorted(set(events)),
-    }
-    if getattr(args, "run_evidence_directory", None):
-        archive_root = Dataset.parse(str(local_directory(args.run_evidence_directory)))
-        for dataset in (source, destination, entity_root, metrics_root):
-            if dataset:
-                separate_roots(archive_root, dataset)
-        archive = RunEvidence(
-            archive_root.root, run_id, coordinator_id, evidence_binding, args.command
-        )
-        state["archive"] = archive
-    with connection(limits) as conn:
-        client = (
-            open_s3(conn, settings)
-            if source.bucket
-            or destination.bucket
-            or (entity_root and entity_root.bucket)
-            or (metrics_root and metrics_root.bucket)
-            else None
-        )
-        source_store = Store(source, client, deadline=started + limits.timeout)
-        merged_store = Store(destination, client, deadline=started + limits.timeout)
-        entity_report, process_inventory = None, None
-        metrics = (
-            ProcessingMetricsStore(
-                Store(metrics_root, client, deadline=started + limits.timeout)
-            )
-            if metrics_root
-            else None
-        )
-
-        def publish_metrics(report, operation):
-            if metrics is None or process_inventory is None or args.command == "plan":
-                return
-            current_entities = None
-            if archive:
-                current_entities = _verify_entity_state(
-                    conn, source_store, merged_store, entities, args, metrics_root
-                )
-                if current_entities["generation_id"] != entity_report.get(
-                    "generation_id"
-                ):
-                    raise CompactionError(
-                        "Entity authority changed before checkpoint publication"
-                    )
-            compacted_inventory = entity_inventory(
-                merged_store, hours, limits.max_files
-            )
-            rows = metric_rows(
-                report,
-                entity_report or {},
-                process_inventory,
-                compacted_inventory,
-                hours,
-                namespace=args.entity_namespace,
-                hosts=tuple(args.entity_host),
-                run_id=run_id,
-                operation=operation,
-                completed_at=datetime.now(timezone.utc).isoformat(),
-            )
-            if archive:
-                archive.append("checkpoint_intent", {"rows": rows})
-            for hour, row in zip(hours, rows, strict=False):
-                metrics.publish(conn, hour, row)
-                if archive:
-                    archive.append(
-                        "checkpoint_verified",
-                        {"hour_start": row["hour_start"], "row": row},
-                    )
-            if archive:
-                if any(
-                    metrics.read(conn, h) != r for h, r in zip(hours, rows, strict=True)
-                ):
-                    raise CompactionError("Checkpoint final GET verification failed")
-                if (
-                    _verify_entity_state(
-                        conn, source_store, merged_store, entities, args, metrics_root
-                    )
-                    != current_entities
-                ):
-                    raise CompactionError(
-                        "Entity authority changed during checkpoint publication"
-                    )
-            report["processing_metrics"] = {
-                "root": metrics_root.root,
-                "hours": len(rows),
-                "run_id": run_id,
-            }
-
-        def recheck_raw():
-            if archive and archive.migration_complete:
-                verify_migrations(
-                    conn,
-                    load_archive(archive.root.as_posix(), run_id),
-                    source_store,
-                    merged_store,
-                    hours,
-                    events,
-                    limits,
-                )
-
-        def record_raw(report):
-            if archive:
-                archive.append("raw_complete", report)
-                archive.migration_complete = migration_complete(report)
-                recheck_raw()
-
-        if entity_root:
-            entities = EntityStore(
-                Store(entity_root, client, deadline=started + limits.timeout),
-                args.entity_namespace,
-                EntityLimits(args.max_entity_rows, args.max_entity_bytes),
-            )
-            if args.command in {
-                "entities-verify",
-                "verify",
-                "checkpoints-repair",
-                "deletions-repair",
-            }:
-
-                def verify_current_entities():
-                    return _verify_entity_state(
-                        conn, source_store, merged_store, entities, args, metrics_root
-                    )
-
-                report = verify_current_entities()
-                if archive:
-                    archive.append("entities_verified", report)
-                if args.command == "checkpoints-repair":
-                    from .phase_evidence import repair_checkpoints
-
-                    return repair_checkpoints(
-                        conn,
-                        args,
-                        archive,
-                        evidence_binding,
-                        source_store,
-                        merged_store,
-                        metrics,
-                        hours,
-                        events,
-                        limits,
-                        verify_current_entities=verify_current_entities,
-                    ), 0
-                if args.command == "entities-verify":
-                    return report, 0
-                entity_report = report
-            if args.command not in {"verify", "deletions-repair"}:
-                # Check raw deletion preflight before any entity publication.
-                if getattr(args, "delete_source", False):
-                    grace = args.grace_minutes
-                    if not 5 <= grace <= 1440 or any(
-                        h + timedelta(hours=1, minutes=grace)
-                        > datetime.now(timezone.utc)
-                        for h in hours
-                    ):
-                        raise CompactionError(
-                            "Source deletion requires closed UTC hours past a "
-                            "5–1440 minute grace"
-                        )
-                if archive and args.command != "plan":
-                    archive.append("entities_intent", {"operation": args.command})
-                entity_report, process_inventory = update_entities(
-                    conn,
-                    source_store,
-                    merged_store,
-                    entities,
-                    hours,
-                    args.entity_host,
-                    initialize=args.command == "entities-init",
-                    plan=args.command == "plan",
-                    allow_empty=getattr(args, "allow_empty_host", False),
-                    max_files=limits.max_files,
-                    resume_init=getattr(args, "resume_init", False),
-                    identity_policy=args.unknown_identity_policy,
-                    identity_max_ratio=args.unknown_identity_max_ratio,
-                    metrics_root=metrics_root.root,
-                )
-                if archive and args.command != "plan":
-                    archive.append("entities_verified", entity_report)
-                if args.command.startswith("entities-"):
-                    if args.command in {"entities-init", "entities-replay"}:
-                        metrics_report = {"hours": [], "partitions": []}
-                        publish_metrics(metrics_report, args.command)
-                        if "processing_metrics" in metrics_report:
-                            entity_report["processing_metrics"] = metrics_report[
-                                "processing_metrics"
-                            ]
-                    return entity_report, 0
-        if args.command == "deletions-repair":
-            from .deletion_recovery import repair_deletions
-
-            return repair_deletions(
-                conn,
-                args,
-                archive,
-                evidence_binding,
-                source_store,
-                merged_store,
-                metrics,
-                hours,
-                events,
-                limits,
-                verify_current_entities=verify_current_entities
-                if entity_root
-                else lambda: None,
-            ), 0
-        if args.command in {"plan", "compact"}:
-            report = process_hours(
-                conn,
-                source_store,
-                merged_store,
-                hours,
-                events,
-                limits,
-                plan=args.command == "plan",
-                target_size_bytes=getattr(args, "target_size_bytes", None),
-                delete_source=getattr(args, "delete_source", False),
-                grace_minutes=getattr(args, "grace_minutes", 10),
-                process_inventory=process_inventory,
-                delete_confirm_attempts=getattr(args, "delete_confirm_attempts", 5),
-                delete_confirm_initial_delay_seconds=getattr(
-                    args, "delete_confirm_initial_delay_seconds", 1.0
-                ),
-                evidence=archive if args.command != "plan" else None,
-            )
-            if archive and args.command != "plan":
-                record_raw(report)
-            if entity_report is not None:
-                report["process_entities"] = entity_report
-                publish_metrics(report, "compact")
-            recheck_raw()
-            return (
-                report,
-                2 if report["status"] == "completed_with_deletion_errors" else 0,
-            )
-        if args.command == "reconcile-delete":
-            report = reconcile_deletions(
-                conn,
-                source_store,
-                merged_store,
-                hours,
-                events,
-                limits,
-                confirm_delete=args.confirm_delete,
-                grace_minutes=args.grace_minutes,
-                delete_confirm_attempts=args.delete_confirm_attempts,
-                delete_confirm_initial_delay_seconds=args.delete_confirm_initial_delay_seconds,
-                evidence=archive,
-            )
-            if archive:
-                record_raw(report)
-            if entity_report is not None:
-                report["process_entities"] = entity_report
-                publish_metrics(report, "reconcile-delete")
-            recheck_raw()
-            return (
-                report,
-                2 if report["status"] == "completed_with_deletion_errors" else 0,
-            )
-        inputs = discover(source_store, hours, events, max_files=limits.max_files)
-        merged = discover(merged_store, hours, events, max_files=limits.max_files)
-        report = {
-            "command": "verify",
-            "duckdb_version": "2.0.0",
-            "source_root": source.root,
-            "destination_root": destination.root,
-            "source_fingerprint": inputs.fingerprint,
-            "merged_fingerprint": merged.fingerprint,
-            "partitions": [],
-        }
-        for leaf in sorted(inputs.groups.keys() | merged.groups.keys()):
-            check = validate_counts(
-                conn,
-                [f.uri for f in inputs.groups.get(leaf, ())],
-                [f.uri for f in merged.groups.get(leaf, ())],
-            )
-            report["partitions"].append({**leaf.as_dict(), **check.as_dict()})
-        recheck(source_store, inputs, hours, max_files=limits.max_files)
-        recheck(merged_store, merged, hours, max_files=limits.max_files)
-        passed = all(p["passed"] for p in report["partitions"])
-        report["status"] = (
-            ("passed" if passed else "failed") if report["partitions"] else "empty"
-        )
-        if entity_report is not None:
-            report["process_entities"] = entity_report
-        return report, 0 if passed else 1
-
-
-def main(argv=None) -> int:
+def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
-        report, code = run(args)
-        print(json.dumps(report, indent=2, sort_keys=True))
-        return code
-    except CompactionError as error:
-        report = {"status": "error", "message": str(error)}
-        for field in ("run_id", "coordinator_run_id", "phase_evidence"):
-            if hasattr(error, field):
-                report[field] = getattr(error, field)
-        if hasattr(error, "destination_hour"):
-            report["destination_hour"] = error.destination_hour
-            report["source_hour"] = error.source_hour
-            report["phase"] = error.phase
-        print(json.dumps(report), file=sys.stderr)
-        return 2
-    except Exception:
-        print(
-            json.dumps(
-                {"status": "error", "message": "Operation failed; details suppressed"}
-            ),
-            file=sys.stderr,
+        if duckdb.__version__ != "2.0.0":
+            raise CompactionError("This tool requires duckdb==2.0.0")
+        s3_mode = args.source_root.startswith(
+            "s3://"
+        ) or args.destination_root.startswith("s3://")
+        if s3_mode:
+            if not args.source_root.startswith(
+                "s3://"
+            ) or not args.destination_root.startswith("s3://"):
+                raise CompactionError("S3 source and destination must both use S3 URIs")
+            s3_roots_separate(
+                args.source_root.rstrip("/"), args.destination_root.rstrip("/")
+            )
+            source, destination = (
+                args.source_root.rstrip("/"),
+                args.destination_root.rstrip("/"),
+            )
+        else:
+            source, destination = separate_roots(
+                args.source_root, args.destination_root
+            )
+        start, end = utc_hour(args.start), utc_hour(args.end)
+        if end <= start:
+            raise CompactionError("End must be after start")
+        if (
+            start.minute
+            or start.second
+            or start.microsecond
+            or end.minute
+            or end.second
+            or end.microsecond
+        ):
+            raise CompactionError("Task range must align to UTC hours")
+        if args.max_selected_hours <= 0:
+            raise CompactionError("Maximum selected-hour count must be positive")
+        if int((end - start).total_seconds() // 3600) > args.max_selected_hours:
+            raise CompactionError("Selected hour-range count exceeds configured limit")
+        if args.target_size_bytes <= 0:
+            raise CompactionError("Target size must be positive")
+        if not s3_mode and not source.is_dir():
+            raise CompactionError(
+                "Local source root does not exist or is not a directory"
+            )
+        positive = (args.threads, args.target_size_bytes)
+        if any(type(value) is not int or value <= 0 for value in positive):
+            raise CompactionError("Threads and target size must be positive")
+        if s3_mode and (not args.report_jsonl or not args.worker_id):
+            raise CompactionError(
+                "S3 requires --report-jsonl and operator-assigned --worker-id"
+            )
+        report_path = (
+            Path(args.report_jsonl).expanduser() if args.report_jsonl else None
         )
+        if report_path:
+            report_path.parent.mkdir(parents=True, exist_ok=True)
+            if not s3_mode:
+                try:
+                    report_path.resolve(strict=False).relative_to(source.resolve())
+                except (ValueError, OSError):
+                    pass
+                else:
+                    raise CompactionError(
+                        "JSONL report path must be outside the local source"
+                    )
+                try:
+                    report_path.resolve(strict=False).relative_to(destination.resolve())
+                except (ValueError, OSError):
+                    pass
+                else:
+                    raise CompactionError(
+                        "JSONL report path must be outside the local destination"
+                    )
+        if s3_mode:
+            for name, default in (
+                ("max_source_files", 1000),
+                ("max_output_files", 256),
+                ("max_input_bytes", 268435456),
+                ("max_output_bytes", 536870912),
+                ("max_footer_bytes", 16777216),
+                ("max_list_pages", 32),
+                ("max_task_requests", 4096),
+                ("max_task_seconds", 900),
+                ("memory_limit", "2GB"),
+                ("temp_limit", "8GB"),
+            ):
+                if getattr(args, name) is None:
+                    setattr(args, name, default)
+            if args.max_task_seconds < 3:
+                raise CompactionError("S3 task deadline must be at least 3 seconds")
+            if args.max_task_requests < 12 or args.max_list_pages < 6:
+                raise CompactionError(
+                    "S3 task request/page limits are below the minimum fixed workflow"
+                )
+            s3_limits = (
+                args.max_source_files,
+                args.max_output_files,
+                args.max_input_bytes,
+                args.max_output_bytes,
+                args.max_footer_bytes,
+                args.max_list_pages,
+                args.max_task_requests,
+                args.max_task_seconds,
+            )
+            if any(type(value) is not int or value <= 0 for value in s3_limits):
+                raise CompactionError("All S3 task limits must be positive integers")
+        else:
+            if any(
+                getattr(args, name) is not None
+                for name in (
+                    "max_source_files",
+                    "max_output_files",
+                    "max_input_bytes",
+                    "max_output_bytes",
+                    "max_footer_bytes",
+                    "max_list_pages",
+                    "max_task_requests",
+                    "max_task_seconds",
+                    "memory_limit",
+                    "temp_directory",
+                    "temp_limit",
+                )
+            ):
+                raise CompactionError(
+                    "S3 resource options cannot be used in local mode; omit them"
+                )
+        tasks_completed = 0
+        try:
+            if s3_mode:
+                session, client = s3_session(profile=args.profile, region=args.region)
+                hour = start
+                while hour < end:
+                    for family in sorted(set(args.families)):
+                        task_started = time.monotonic()
+                        stage = "inventory"
+                        limits = TaskLimits(
+                            max_files=args.max_source_files,
+                            max_input_bytes=args.max_input_bytes,
+                            max_output_bytes=args.max_output_bytes,
+                            max_footer_bytes=args.max_footer_bytes,
+                            max_task_seconds=args.max_task_seconds,
+                            max_list_pages=args.max_list_pages,
+                            max_task_requests=args.max_task_requests,
+                            max_output_files=args.max_output_files,
+                            max_output_objects=args.max_output_files,
+                        )
+                        try:
+                            result = compact_s3_hour(
+                                client,
+                                session,
+                                source,
+                                destination,
+                                family,
+                                hour,
+                                limits,
+                                args.target_size_bytes,
+                                threads=args.threads,
+                                memory_limit=args.memory_limit,
+                                temp_directory=args.temp_directory,
+                                temp_limit=args.temp_limit,
+                                profile=args.profile,
+                                region=args.region,
+                            )
+                            stage = "complete"
+                        except Exception as exc:
+                            _append_failure(
+                                report_path,
+                                exc,
+                                family=family,
+                                hour=hour,
+                                stage=getattr(exc, "stage", stage),
+                                started=task_started,
+                                worker_id=args.worker_id,
+                                credential_source=(
+                                    f"profile:{args.profile}"
+                                    if args.profile
+                                    else "default-chain"
+                                ),
+                            )
+                            raise
+                        result["credential_source"] = (
+                            f"profile:{args.profile}"
+                            if args.profile
+                            else "default-chain"
+                        )
+                        result["worker_id"] = args.worker_id
+                        result["stage"] = stage
+                        result["elapsed_seconds"] = round(
+                            time.monotonic() - task_started, 3
+                        )
+                        if report_path:
+                            append_jsonl(str(report_path), result)
+                        tasks_completed += 1
+                    hour += timedelta(hours=1)
+            else:
+                with duckdb.connect(
+                    ":memory:", config={"threads": args.threads}
+                ) as conn:
+                    hour = start
+                    while hour < end:
+                        for family in sorted(set(args.families)):
+                            task_started = time.monotonic()
+                            try:
+                                result = compact_local_hour(
+                                    conn,
+                                    source,
+                                    destination,
+                                    family,
+                                    hour,
+                                    target_size_bytes=args.target_size_bytes,
+                                )
+                            except Exception as exc:
+                                _append_failure(
+                                    report_path,
+                                    exc,
+                                    family=family,
+                                    hour=hour,
+                                    stage=getattr(
+                                        exc,
+                                        "stage",
+                                        "local_copy_or_readback"
+                                        if "manual cleanup" in str(exc).lower()
+                                        else "local_planning_or_validation",
+                                    ),
+                                    started=task_started,
+                                    worker_id=args.worker_id,
+                                    credential_source=None,
+                                )
+                                raise
+                            if report_path:
+                                result.update(
+                                    {
+                                        "stage": "complete",
+                                        "elapsed_seconds": round(
+                                            time.monotonic() - task_started, 3
+                                        ),
+                                        "worker_id": args.worker_id,
+                                    }
+                                )
+                                append_jsonl(str(report_path), result)
+                            tasks_completed += 1
+                        hour += timedelta(hours=1)
+        except Exception:
+            raise
+        print(json.dumps({"tasks_completed": tasks_completed}, sort_keys=True))
+        return 0
+    except Exception as exc:
+        print(f"raw-sensor-compact: {exc}", file=sys.stderr)
         return 2
+
+
+def _append_failure(
+    report_path, exc, *, family, hour, stage, started, worker_id, credential_source
+):
+    if not report_path:
+        return
+    context = getattr(exc, "rc03_context", {})
+    message = str(exc).lower()
+    if "denied by configured credentials" in message or "accessdenied" in message:
+        error_type = "S3PermissionDenied"
+    elif "credential" in message or "access key" in message:
+        error_type = "AwsCredentialResolutionError"
+    elif "httpfs" in message:
+        error_type = "DuckDBHttpfsUnavailable"
+    else:
+        error_type = type(exc).__name__
+    append_jsonl(
+        str(report_path),
+        {
+            "status": "task_failed",
+            "error_type": error_type,
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "worker_id": worker_id,
+            "credential_source": credential_source,
+            "s3_access_denied": error_type == "S3PermissionDenied",
+            "manual_cleanup_required": bool(
+                context.get("manual_cleanup_required", False)
+            ),
+            "family": family,
+            "dayPK": hour.strftime("%Y%m%d"),
+            "hourPK": hour.strftime("%H"),
+            "stage": stage,
+            "copy_attempted": bool(context.get("copy_attempted", False)),
+            **context,
+        },
+    )
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@ from setuptools import setup
 install_requires = [
     "altair",
     "boto3",
-    "duckdb",
+    "duckdb==2.0.0",
     "dynaconf",
     "fsspec",
     "gitpython",

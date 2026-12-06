@@ -3,6 +3,8 @@ name = "pypi"
 url = "https://pypi.org/simple"
 verify_ssl = true
 
+# Historical/retired Pipenv manifest. The supported environment is pyproject.toml + uv.lock.
+
 [dev-packages]
 black = {version = "*", extras = ["jupyter"]}
 isort = "*"
@@ -16,7 +18,7 @@ types-pyyaml = "*"
 [packages]
 altair = "*"
 boto3 = "*"
-duckdb = "*"
+duckdb = "==2.0.0"
 dynaconf = "*"
 fsspec = "*"
 humanfriendly = "*"

@@ -2,36 +2,23 @@ packages=./wintappy
 analytics=./wintappy/analytics
 
 UV_RUN=uv run
-DBT_UV_RUN ?= uv run --dev
 DBT_DIR=wintap_dbt
-DBT=$(DBT_UV_RUN) --project . dbt
-DBT_ROUTE=$(DBT_UV_RUN) --project . python -m wintappy.coordination.client --dbt-command '$(DBT)' --dbt-project $(DBT_DIR)
-DBT_DIRECT_ROUTE=WINTAP_DBT_COORDINATION_MODE=direct WINTAP_DBT_INCLUDE_COMPACTED=false WINTAP_DBT_FAST_SOURCE_DISCOVERY=true $(DBT_ROUTE)
+DBT=$(UV_RUN) --project . dbt --project-dir $(DBT_DIR) --profiles-dir $(DBT_DIR)
 
 WINTAP_DBT_DATASET ?= $(WINTAP_DATA_ROOT)
 WINTAP_DBT_RAW_SENSOR_DATASET ?= $(WINTAP_DBT_DATASET)
 WINTAP_DBT_COMPACTED_ROOT ?= $(WINTAP_DBT_RAW_SENSOR_DATASET)/compacted
-WINTAP_DBT_INCLUDE_COMPACTED ?= true
-WINTAP_DBT_PROCESS_ENTITY_ROOT ?=
-WINTAP_DBT_PROCESS_ENTITY_HOSTS ?=
-WINTAP_DBT_PROCESS_ENTITY_NAMESPACE ?=
-WINTAP_DBT_PROCESS_UNKNOWN_IDENTITY_POLICY ?=reject
-WINTAP_DBT_PROCESS_UNKNOWN_IDENTITY_MAX_RATIO ?=0.05
-WINTAP_DBT_PROCESSING_METRICS_ROOT ?= $(WINTAP_DBT_RAW_SENSOR_DATASET)/processing_metrics
+WINTAP_DBT_COMPACTED_WINDOW_VALIDATED ?=
 WINTAP_DBT_DATABASE ?= $(WINTAP_DATA_ROOT)/duckdb/wintap.duckdb
-WINTAP_DBT_START_DAY ?= $(if $(findstring ://,$(WINTAP_DBT_RAW_SENSOR_DATASET) $(WINTAP_DBT_COMPACTED_ROOT)),,$(shell for root in "$(WINTAP_DBT_RAW_SENSOR_DATASET)/raw_sensor" "$(WINTAP_DBT_COMPACTED_ROOT)"; do if [ -d "$$root" ]; then find "$$root" -type d -name 'dayPK=*' 2>/dev/null; fi; done | sed 's|.*/dayPK=||' | sort | head -1))
-WINTAP_DBT_END_DAY ?= $(if $(findstring ://,$(WINTAP_DBT_RAW_SENSOR_DATASET) $(WINTAP_DBT_COMPACTED_ROOT)),,$(shell for root in "$(WINTAP_DBT_RAW_SENSOR_DATASET)/raw_sensor" "$(WINTAP_DBT_COMPACTED_ROOT)"; do if [ -d "$$root" ]; then find "$$root" -type d -name 'dayPK=*' 2>/dev/null; fi; done | sed 's|.*/dayPK=||' | sort | tail -1))
+WINTAP_DBT_INPUT_ROOT = $(if $(filter compacted,$(WINTAP_DBT_INPUT_MODE)),$(WINTAP_DBT_COMPACTED_ROOT),$(WINTAP_DBT_RAW_SENSOR_DATASET)/raw_sensor)
+WINTAP_DBT_START_DAY ?= $(if $(findstring ://,$(WINTAP_DBT_INPUT_ROOT)),,$(shell find "$(WINTAP_DBT_INPUT_ROOT)" -type d -name 'dayPK=*' 2>/dev/null | sed 's|.*/dayPK=||' | sort | head -1))
+WINTAP_DBT_END_DAY ?= $(if $(findstring ://,$(WINTAP_DBT_INPUT_ROOT)),,$(shell find "$(WINTAP_DBT_INPUT_ROOT)" -type d -name 'dayPK=*' 2>/dev/null | sed 's|.*/dayPK=||' | sort | tail -1))
 
 export WINTAP_DBT_DATASET
 export WINTAP_DBT_RAW_SENSOR_DATASET
+export WINTAP_DBT_INPUT_MODE
 export WINTAP_DBT_COMPACTED_ROOT
-export WINTAP_DBT_INCLUDE_COMPACTED
-export WINTAP_DBT_PROCESS_ENTITY_ROOT
-export WINTAP_DBT_PROCESS_ENTITY_HOSTS
-export WINTAP_DBT_PROCESS_ENTITY_NAMESPACE
-export WINTAP_DBT_PROCESS_UNKNOWN_IDENTITY_POLICY
-export WINTAP_DBT_PROCESS_UNKNOWN_IDENTITY_MAX_RATIO
-export WINTAP_DBT_PROCESSING_METRICS_ROOT
+export WINTAP_DBT_COMPACTED_WINDOW_VALIDATED
 export WINTAP_DBT_DATABASE
 export WINTAP_DBT_START_DAY
 export WINTAP_DBT_END_DAY
@@ -80,24 +67,20 @@ cleanpynb:
 	$(UV_RUN) nbstripout --install --attributes .gitattributes
 
 dbt-check-output:
-	@$(DBT_UV_RUN) --project . python scripts/check_dbt_config.py --output-only
+	@$(UV_RUN) --project . python scripts/check_dbt_config.py --output-only
 
 dbt-check-config:
-	@$(DBT_UV_RUN) --project . python scripts/check_dbt_config.py
+	@$(UV_RUN) --project . python scripts/check_dbt_config.py
 
 print-dbt-config: dbt-check-config
 	@echo "WINTAP_DATA_ROOT=$$WINTAP_DATA_ROOT"
 	@echo "WINTAP_DBT_DATASET=$$WINTAP_DBT_DATASET"
 	@echo "WINTAP_DBT_RAW_SENSOR_DATASET=$$WINTAP_DBT_RAW_SENSOR_DATASET"
 	@echo "WINTAP_DBT_COMPACTED_ROOT=$$WINTAP_DBT_COMPACTED_ROOT"
-	@echo "WINTAP_DBT_INCLUDE_COMPACTED=$$WINTAP_DBT_INCLUDE_COMPACTED"
-	@echo "WINTAP_DBT_PROCESS_ENTITY_ROOT=$$WINTAP_DBT_PROCESS_ENTITY_ROOT"
-	@echo "WINTAP_DBT_PROCESS_ENTITY_HOSTS=$$WINTAP_DBT_PROCESS_ENTITY_HOSTS"
-	@echo "WINTAP_DBT_PROCESS_ENTITY_NAMESPACE=$$WINTAP_DBT_PROCESS_ENTITY_NAMESPACE"
-	@echo "WINTAP_DBT_PROCESS_UNKNOWN_IDENTITY_POLICY=$$WINTAP_DBT_PROCESS_UNKNOWN_IDENTITY_POLICY"
-	@echo "WINTAP_DBT_PROCESS_UNKNOWN_IDENTITY_MAX_RATIO=$$WINTAP_DBT_PROCESS_UNKNOWN_IDENTITY_MAX_RATIO"
-	@echo "WINTAP_DBT_PROCESSING_METRICS_ROOT=$$WINTAP_DBT_PROCESSING_METRICS_ROOT"
-	@case "$$WINTAP_DBT_RAW_SENSOR_DATASET" in s3://*) echo "RAW_SOURCE_TYPE=s3";; *) echo "RAW_SOURCE_TYPE=local";; esac
+	@echo "WINTAP_DBT_COMPACTED_WINDOW_VALIDATED=$$WINTAP_DBT_COMPACTED_WINDOW_VALIDATED"
+	@echo "WINTAP_DBT_INPUT_MODE=$$WINTAP_DBT_INPUT_MODE"
+	@echo "WINTAP_DBT_INPUT_ROOT=$$WINTAP_DBT_INPUT_ROOT"
+	@case "$$WINTAP_DBT_INPUT_ROOT" in s3://*) echo "INPUT_SOURCE_TYPE=s3";; *) echo "INPUT_SOURCE_TYPE=local";; esac
 	@echo "WINTAP_DBT_DATABASE=$$WINTAP_DBT_DATABASE"
 	@echo "WINTAP_DBT_START_DAY=$$WINTAP_DBT_START_DAY"
 	@echo "WINTAP_DBT_END_DAY=$$WINTAP_DBT_END_DAY"
@@ -105,32 +88,27 @@ print-dbt-config: dbt-check-config
 	@echo "WINTAP_DBT_END_HOUR=$$WINTAP_DBT_END_HOUR"
 
 dbt-check-source: dbt-check-config
-	$(DBT_ROUTE) dbt-source
+	$(DBT) run-operation validate_raw_sensor_source
 
 dbt-debug: dbt-check-config
-	$(DBT_ROUTE) dbt-debug
+	$(DBT) debug
 
 dbt-build: dbt-check-config
-	$(DBT_ROUTE) dbt-build
-
-# Explicit read-only path for a new S3 dataset before compaction/coordination
-# initialization. The route enforces raw-only input and never falls back to it.
-dbt-build-direct: dbt-check-config
-	$(DBT_DIRECT_ROUTE) dbt-build
+	$(DBT) build
 
 dbt-test: dbt-check-config
-	$(DBT_ROUTE) dbt-test
+	$(DBT) test
 
 dbt-docs: dbt-check-config
-	$(DBT_ROUTE) dbt-docs
+	$(DBT) docs generate
 
 qa-pid-hash: dbt-check-config
 	duckdb -cmd ".maxwidth 240" "$$WINTAP_DBT_DATABASE" < $(DBT_DIR)/qa/pid_hash_orphan_checks.sql
 
 qa-dashboard: dbt-check-output
-	$(DBT_UV_RUN) --project . marimo run notebooks/wintap_dbt_overview.py
+	$(UV_RUN) --project . marimo run notebooks/wintap_dbt_overview.py
 
 qa-pidstat: dbt-check-output
-	$(DBT_UV_RUN) --project . marimo run ../Lintap/teletap/grokdata_marimo.py
+	$(UV_RUN) --project . marimo run ../Lintap/teletap/grokdata_marimo.py
 
-.PHONY: fmt fmt-check lint test ci venv rebuild-venv build clean source-install setup requirements cleanpynb dbt-check-output dbt-check-config dbt-check-source print-dbt-config dbt-debug dbt-build dbt-build-direct dbt-test dbt-docs qa-pid-hash qa-dashboard qa-pidstat
+.PHONY: fmt fmt-check lint test ci venv rebuild-venv build clean source-install setup requirements cleanpynb dbt-check-output dbt-check-config dbt-check-source print-dbt-config dbt-debug dbt-build dbt-test dbt-docs qa-pid-hash qa-dashboard qa-pidstat

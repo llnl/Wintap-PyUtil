@@ -12,16 +12,20 @@ DBT is now the primary post-processing path. The canonical input is a `raw_senso
 <dataset>/compacted/<event_type>/dayPK=YYYYMMDD/hourPK=HH[/protoPK=...]/<merged>.parquet
 ```
 
-DBT reads both raw and compacted locations with name-aligned UNION ALL semantics.
-Compaction validates then deletes source prefixes after the UTC upload grace;
-run DBT after successful migration, not during overlap or an unreconciled failure.
-`WINTAP_DBT_COMPACTED_ROOT` optionally overrides the direct compacted event root.
+Each DBT invocation explicitly selects either `raw` or `compacted` input; it never
+mixes the roots or falls back between them. Compacted reads use the fixed v1
+catalog with name union disabled. Before a compacted build, the operator must
+validate completeness of the selected day/hour window and set
+`WINTAP_DBT_COMPACTED_WINDOW_VALIDATED=true`. This is an explicit operator
+assertion, not automatic proof that upstream compaction is complete.
+`WINTAP_DBT_COMPACTED_ROOT` optionally overrides the compacted event root. Raw
+inputs are retained; no compaction-triggered source deletion is performed.
 See [the DBT guide](wintap_dbt/README.md#compaction-migration-contract).
 
 The [hourly compactor](extras/raw-sensor-compact/README.md) lives in
 `extras/raw-sensor-compact/` as a standalone UV project, with its own lockfile
-and DuckDB **2.0.0** environment. It does not upgrade the main pipeline's
-DuckDB **1.5.6** dependency. From this repository root:
+and DuckDB **2.0.0** environment. The main PyUtil/DBT environment also uses
+DuckDB **2.0.0**. From this repository root:
 
 ```bash
 uv run --project extras/raw-sensor-compact --locked raw-sensor-compact --help
@@ -90,12 +94,16 @@ DBT Makefile targets use `uv run --isolated --dev` by default so a missing or br
 
 Create the development environment and install the package in editable mode:
 
-The canonical Python/DBT environment pins DuckDB **1.5.6** in `pyproject.toml`.
-The DBT adapter remains on the 1.9 line; DuckDB 2.0 is used only by the isolated compactor.
+Create the development environment from the active `pyproject.toml` and
+`uv.lock` manifests. The DBT adapter remains on the 1.9 line.
 
 ```bash
 uv sync --dev
 ```
+
+The historical `Pipfile`/`Pipfile.lock` workflow is retired and the lock is stale;
+do not use Pipenv to provision the supported environment. The standalone
+compactor has a separate `uv.lock`.
 
 Run commands through uv:
 

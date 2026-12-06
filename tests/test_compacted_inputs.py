@@ -1,7 +1,7 @@
-"""Real DBT dual-root checks and opt-in end-to-end compactor migration."""
+"""Real DBT local contract-mode integration using synthetic fixtures only."""
 
-import hashlib
-import json
+from __future__ import annotations
+
 import os
 import subprocess
 import sys
@@ -10,394 +10,598 @@ from pathlib import Path
 import duckdb
 import pytest
 
-from .test_dbt_source_validation import CONFIG, ROOT, env, operation, parquet_file
-from .test_network_activity_sql import render
+ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.mark.parametrize("state", ["raw", "mixed", "compacted"])
-def test_preflight_both_roots(env, tmp_path, state):
-    path = parquet_file(tmp_path)
-    if state != "raw":
-        dest = tmp_path / "input/compacted" / path.relative_to(tmp_path / "input/raw_sensor")
-        dest.parent.mkdir(parents=True)
-        path.rename(dest)
-    if state == "mixed":
-        parquet_file(tmp_path)
-    elif state == "compacted":
-        (tmp_path / "input/raw_sensor/pidstat/dayPK=20261031/hourPK=09").rmdir()
-        (tmp_path / "input/raw_sensor/pidstat/dayPK=20261031").rmdir()
-        (tmp_path / "input/raw_sensor/pidstat").rmdir()
-        (tmp_path / "input/raw_sensor").rmdir()
-    result = operation(env, tmp_path)
-    assert result.returncode == 0, result.stdout + result.stderr
-
-
-def test_compacted_override_and_local_date_discovery(env, tmp_path):
-    path = parquet_file(tmp_path)
-    compacted = tmp_path / "different/compacted"
-    dest = compacted / path.relative_to(tmp_path / "input/raw_sensor")
-    dest.parent.mkdir(parents=True)
-    path.rename(dest)
-    env["WINTAP_DBT_COMPACTED_ROOT"] = str(compacted)
-    env.pop("WINTAP_DBT_START_DAY")
-    env.pop("WINTAP_DBT_END_DAY")
-    result = subprocess.run(
-        ["make", "print-dbt-config"], cwd=ROOT, env=env, capture_output=True, text=True, timeout=90
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "WINTAP_DBT_START_DAY=20261031" in result.stdout
-    assert f"WINTAP_DBT_COMPACTED_ROOT={compacted}" in result.stdout
-
-
-def test_overlap_roots_rejected(env):
-    env["WINTAP_DBT_COMPACTED_ROOT"] = env["WINTAP_DBT_RAW_SENSOR_DATASET"] + "/raw_sensor"
-    with pytest.raises(ValueError, match="overlap"):
-        CONFIG.validate(env)
-
-
-def test_overlap_rows_are_not_suppressed(env, tmp_path):
-    seed_fixture(tmp_path / "input/raw_sensor")
-    path = tmp_path / "input/raw_sensor/pidstat/dayPK=20260101/hourPK=23/host0.parquet"
-    dest = tmp_path / "input/compacted/pidstat/dayPK=20260101/hourPK=23/host0.parquet"
-    dest.parent.mkdir(parents=True)
-    dest.write_bytes(path.read_bytes())
+def env_for(tmp_path: Path, mode: str, input_root: Path) -> dict[str, str]:
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("WINTAP_", "AWS_", "DUCKDB_"))
+    }
     env.update(
+        WINTAP_DATA_ROOT=str(tmp_path / "out"),
+        WINTAP_DBT_DATASET=str(tmp_path / "out"),
+        WINTAP_DBT_DATABASE=str(tmp_path / "out" / f"{mode}.duckdb"),
+        WINTAP_DBT_INPUT_MODE=mode,
+        WINTAP_DBT_RAW_SENSOR_DATASET=str(tmp_path / "dataset"),
+        WINTAP_DBT_COMPACTED_ROOT=str(input_root),
+        WINTAP_DBT_COMPACTED_WINDOW_VALIDATED="true",
         WINTAP_DBT_START_DAY="20260101",
         WINTAP_DBT_END_DAY="20260101",
-        WINTAP_DBT_START_HOUR="23",
-        WINTAP_DBT_END_HOUR="23",
+        WINTAP_DBT_START_HOUR="00",
+        WINTAP_DBT_END_HOUR="02",
+        DBT_SEND_ANONYMOUS_USAGE_STATS="false",
     )
-    build(env, tmp_path / "overlap-build", select=("stg_pidstat_metrics", "pidstat_metrics"))
-    with duckdb.connect(env["WINTAP_DBT_DATABASE"], read_only=True) as conn:
-        assert conn.execute("select count(*) from stg_pidstat_metrics").fetchone() == (6,)
-        assert conn.execute(
-            "select count(*) from pidstat_metrics where container_id is null"
-        ).fetchone() == (6,)
+    return env
 
 
-def fixture_queries():
-    """Known telemetry, genuine duplicates, and optional-column drift."""
-    common = "'test-agent' AgentId, 'test-host' Hostname, 'process-one' PidHash, 42 PID, 'worker' ProcessName"
-    process = common + ", 'START' ActivityType, 134117856000000000::BIGINT EventTime"
-    process += ", " + ", ".join(
-        f"NULL::VARCHAR {c}"
-        for c in "ProcessArgs UserName ParentPidHash ProcessPath FileMD5 FileSHA2".split()
-    )
-    process += ", " + ", ".join(
-        f"0::BIGINT {c}"
-        for c in "ParentPID CpuCycleCount CpuUtilization CommitCharge CommitPeak ReadOperationCount WriteOperationCount ReadTransferKilobytes WriteTransferKilobytes HardFaultCount TokenElevationType ExitCode".split()
-    )
-    process += ", NULL::VARCHAR ExecutionObservationKind"
-    process += ", NULL::BIGINT ObservationTimeFileTimeUtc"
-    process += ", NULL::BIGINT ObservationTimeMonotonicNanoseconds"
-    process += ", NULL::BIGINT ReceiveTime"
-    host = "'test-agent' AgentId, 'test-host' Hostname, 1767225600::BIGINT EventTime, 'test-os' OS, '1' OSVersion, 'arm64' Arch, 4 ProcessorCount, 2000 ProcessorSpeed, false HasBattery, '' \"Domain\", '' DomainRole, 0::BIGINT LastBoot, '7' WintapVersion, '7' ETLVersion"
-    file = (
-        common
-        + ", '/case/File' file_path, 'file-one' file_hash, 'Read' ActivityType, 10::BIGINT BytesRequested, 2 EventCount, 134117856000000000::BIGINT FirstSeen, 134117856001000000::BIGINT LastSeen, 1767225600::BIGINT EventTime"
-    )
-    network = (
-        common
-        + ", 'producer-{proto}-connection' ConnId, '{proto}' Protocol, '{activity}' IpEvent, 134117856000000000::BIGINT FirstSeenMs, 134117856001000000::BIGINT LastSeenMs, '127.0.0.1' SourceIPAddressString, '127.0.0.2' DestinationIPAddressString, 2130706433::BIGINT LocalIpAddr, 2130706434::BIGINT RemoteIpAddr, '' LocalIpPrivateGateway, '' RemoteIpPrivateGateway, 1000 LocalPort, 2000 RemotePort, 2 EventCount, 10 PacketSize, 5 MinPacketSize, 5 MaxPacketSize, 50 PacketSizeSquared"
-    )
-    macip = "'test-agent' AgentId, 'test-host' Hostname, '' PrivateGateway, 2130706433::BIGINT IpAddr, '00:00:00:00:00:01' Mac, 1500 MTU, 1767225600::BIGINT EventTime"
-    pidstat = "timestamp '2026-01-01 00:00:00' AS time, 1000 uid, 42 pid, 'worker' command, 'test-host' hostname, NULL::VARCHAR cgroup_path, 1::BIGINT pid_ns_inode, NULL::VARCHAR container_runtime, NULL::VARCHAR container_id"
-    pidstat += ", " + ", ".join(
-        f"1::FLOAT {c}"
-        for c in "usr_percent system_percent guest_percent wait_percent cpu_percent minflt_per_sec majflt_per_sec mem_percent kb_read_per_sec kb_write_per_sec kb_cancelled_write_per_sec context_switch_per_sec nonvoluntary_context_switch_per_sec".split()
-    )
-    pidstat += ", 0 cpu_core, 100::BIGINT vsz_kb, 50::BIGINT rss_kb, 0 iodelay_ticks"
-    return {
-        "raw_host": host,
-        "raw_process": process,
-        "raw_process_file": file,
-        "raw_macip": macip,
-        "pidstat": pidstat,
-        "raw_process_conn_incr/protoPK=tcp": network.format(proto="tcp", activity="TcpIpSend"),
-        "raw_process_conn_incr/protoPK=udp": network.format(proto="udp", activity="UdpIpSend"),
-    }
-
-
-def seed_fixture(directory):
+def _write(path: Path, sql: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     with duckdb.connect() as conn:
-        for day, hour in (("20260101", "23"), ("20260102", "00")):
-            for event, fields in fixture_queries().items():
-                family, _, proto = event.partition("/")
-                leaf = directory / family / f"dayPK={day}" / f"hourPK={hour}"
-                if proto:
-                    leaf /= proto
-                leaf.mkdir(parents=True)
-                for i in range(2):
-                    query = "select " + fields + " from range(2)"
-                    if family == "pidstat" and i == 0:
-                        query = "select * exclude(container_id) from (" + query + ")"
-                    elif i == 1:
-                        # Reorder fields without changing rows.
-                        cols = [r[0] for r in conn.execute("describe " + query).fetchall()]
-                        query = (
-                            "select "
-                            + ",".join('"' + c + '"' for c in reversed(cols))
-                            + " from ("
-                            + query
-                            + ")"
-                        )
-                    conn.execute(
-                        "copy (" + query + ") to ? (format parquet)",
-                        [str(leaf / f"host{i}.parquet")],
-                    )
+        conn.execute(f"COPY ({sql}) TO ? (FORMAT PARQUET)", [str(path)])
 
 
-def test_process_conn_dbt_build_preserves_producer_conn_id(env, tmp_path):
-    seed_fixture(tmp_path / "input/raw_sensor")
-    env.update(
-        WINTAP_DBT_START_DAY="20260101",
-        WINTAP_DBT_START_HOUR="23",
-        WINTAP_DBT_END_DAY="20260102",
-        WINTAP_DBT_END_HOUR="00",
+def fixtures(root: Path) -> None:
+    day, hour = "20260101", "00"
+    process_root = root / "raw_process" / f"dayPK={day}" / f"hourPK={hour}"
+    process_root.mkdir(parents=True, exist_ok=True)
+    process_sql = """SELECT 'START'::VARCHAR ActivityType, 'agent'::VARCHAR AgentId,
+      'host'::VARCHAR Hostname, 'hash-parent'::VARCHAR ParentPidHash,
+      'hash-child'::VARCHAR PidHash, 'worker'::VARCHAR ProcessName,
+      42::INTEGER PID, 134117856000000000::BIGINT EventTime,
+      'cmd'::VARCHAR CommandLine, 'C:\\worker.exe'::VARCHAR ProcessPath,
+      'user'::VARCHAR UserName, 0::INTEGER ParentPid,
+      0::BIGINT CPUCycleCount, 0::INTEGER CPUUtilization, 0::BIGINT CommitCharge,
+      0::BIGINT CommitPeak, 0::BIGINT ReadOperationCount, 0::BIGINT WriteOperationCount,
+      0::BIGINT ReadTransferKiloBytes, 0::BIGINT WriteTransferKiloBytes,
+      0::INTEGER HardFaultCount, 0::INTEGER TokenElevationType, 0::BIGINT ExitCode,
+      'EXEC_SUCCESS'::VARCHAR ExecutionObservationKind,
+      134117856000000000::BIGINT ObservationTimeFileTimeUtc,
+      100::BIGINT ObservationTimeMonotonicNanoseconds, 1767225600::BIGINT ReceiveTime,
+      'refresh'::VARCHAR ObservationRunId, 'key'::VARCHAR UniqueProcessKey,
+      NULL::VARCHAR FileMd5, NULL::VARCHAR FileSha2, NULL::BIGINT StartTime,
+      'windows'::VARCHAR ObservationClockDomain"""
+    _write(process_root / "process.parquet", process_sql)
+    net_root = root / "raw_process_conn_incr" / f"dayPK={day}" / f"hourPK={hour}"
+    network = """SELECT 'agent'::VARCHAR AgentId, 'host'::VARCHAR Hostname,
+      'hash-child'::VARCHAR PidHash, 'worker'::VARCHAR ProcessName,
+      'conn-{id}'::VARCHAR ConnId, '{proto}'::VARCHAR Protocol,
+      '{activity}'::VARCHAR IpEvent, 134117856000000000::BIGINT FirstSeenMs,
+      134117856001000000::BIGINT LastSeenMs, '127.0.0.1'::VARCHAR SourceIpAddressString,
+      '127.0.0.2'::VARCHAR DestinationIpAddressString, 2130706433::BIGINT LocalIpAddr,
+      2130706434::BIGINT RemoteIpAddr, ''::VARCHAR LocalIpPrivateGateway,
+      ''::VARCHAR RemoteIpPrivateGateway, 1000::INTEGER LocalPort,
+      2000::INTEGER RemotePort,
+      2::INTEGER EventCount, 10::INTEGER PacketSize, 5::INTEGER MinPacketSize,
+      5::INTEGER MaxPacketSize, 50::BIGINT PacketSizeSquared,
+      42::INTEGER PID, 'SEND'::VARCHAR ActivityType"""
+    for proto, activity in (("tcp", "TcpIpSend"), ("udp", "UdpIpSend")):
+        _write(
+            net_root / f"protoPK={proto}" / f"network-{proto}.parquet",
+            network.format(proto=proto, activity=activity, id=proto),
+        )
+    file_root = root / "raw_process_file" / f"dayPK={day}" / f"hourPK={hour}"
+    _write(
+        file_root / "file.parquet",
+        "SELECT 'agent'::VARCHAR AgentId, 'host'::VARCHAR Hostname, "
+        "'hash-child'::VARCHAR PidHash, 'worker'::VARCHAR ProcessName, "
+        "'/tmp/a'::VARCHAR File_Path, 'f'::VARCHAR File_Hash, "
+        "'Read'::VARCHAR ActivityType, 10::INTEGER BytesRequested, "
+        "2::INTEGER EventCount, 134117856000000000::BIGINT FirstSeen, "
+        "134117856001000000::BIGINT LastSeen, 1767225600::BIGINT EventTime, "
+        "42::INTEGER PID, 'Wintap'::VARCHAR MessageType",
+    )
+    pid_root = root / "pidstat" / f"dayPK={day}" / f"hourPK={hour}"
+    _write(
+        pid_root / "pid.parquet",
+        """SELECT TIMESTAMP '2026-01-01 00:01:00' time,
+          1000::INTEGER uid, 42::INTEGER pid, 0::INTEGER cpu_core,
+          0::INTEGER iodelay_ticks, 100::BIGINT vsz_kb, 50::BIGINT rss_kb,
+          42::BIGINT pid_ns_inode, 0.0::FLOAT usr_percent,
+          0.0::FLOAT system_percent, 0.0::FLOAT guest_percent,
+          0.0::FLOAT wait_percent, 1.0::FLOAT cpu_percent,
+          0.0::FLOAT minflt_per_sec, 0.0::FLOAT majflt_per_sec,
+          0.1::FLOAT mem_percent, 0.0::FLOAT kb_read_per_sec,
+          0.0::FLOAT kb_write_per_sec, 0.0::FLOAT kb_cancelled_write_per_sec,
+          0.0::FLOAT context_switch_per_sec,
+          0.0::FLOAT nonvoluntary_context_switch_per_sec,
+          'worker'::VARCHAR command, 'host'::VARCHAR hostname,
+          ''::VARCHAR cgroup_path, ''::VARCHAR container_runtime,
+          ''::VARCHAR container_id""",
     )
 
-    build(
-        env,
-        tmp_path / "conn-id-build",
-        select=(
-            "stg_raw_process_conn_incr",
-            "process_conn_incr",
-            "process_conn_incr_conn_id_not_null",
-        ),
-    )
 
-    with duckdb.connect(env["WINTAP_DBT_DATABASE"], read_only=True) as conn:
-        assert conn.execute(
-            "select distinct conn_id from process_conn_incr order by conn_id"
-        ).fetchall() == [
-            ("producer-tcp-connection",),
-            ("producer-udp-connection",),
-        ]
-
-
-def test_process_model_selects_stable_paired_image_row():
-    """Changing image fields are selected together and independently of input order."""
-    query = "select " + fixture_queries()["raw_process"]
-    model = render(ROOT / "wintap_dbt/models/silver/process.sql")
-    inputs, outputs = [], []
-    with duckdb.connect() as conn:
-        conn.execute("set threads=1")
-        conn.execute("create table stg_raw_process as " + query + " where false")
-        for paths in (("/before", "/after"), ("/after", "/before")):
-            conn.execute("delete from stg_raw_process")
-            for path in paths:
-                conn.execute(
-                    "insert into stg_raw_process select * replace (? as ProcessPath) from ("
-                    + query
-                    + ")",
-                    [path],
-                )
-            inputs.append(conn.execute("select * from stg_raw_process order by all").fetchall())
-            outputs.append(
-                conn.execute(
-                    "select process_path, filename, file_id from (" + model + ")"
-                ).fetchall()
-            )
-    assert inputs[0] == inputs[1]  # Same rows and multiplicities.
-    assert outputs[0] == outputs[1]
-    assert outputs[0][0][0] in ("/before", "/after")
-    assert outputs[0][0][1] == outputs[0][0][0]
-
-
-def test_process_model_prefers_refresh_then_success_and_excludes_attempts():
-    query = "select " + fixture_queries()["raw_process"]
-    model = render(ROOT / "wintap_dbt/models/silver/process.sql")
-    with duckdb.connect() as conn:
-        conn.execute("create table stg_raw_process as " + query + " where false")
-        rows = [
-            ("python", "/usr/bin/python", "initial", "START", None, 100),
-            ("missing", "/bin/missing", "attempt", "START", "exec_attempt", 200),
-            ("worker", "/opt/worker", "success", "START", "exec_success", 300),
-            ("python", "/usr/bin/python", "refresh", "Refresh", None, 400),
-        ]
-        for name, path, args, activity, kind, observed_at in rows:
-            conn.execute(
-                """
-                insert into stg_raw_process
-                select * replace (
-                    ? as ProcessName,
-                    ? as ProcessPath,
-                    ? as ProcessArgs,
-                    ? as ActivityType,
-                    ? as ExecutionObservationKind,
-                    ? as ObservationTimeFileTimeUtc,
-                    ? as ObservationTimeMonotonicNanoseconds,
-                    ? as ReceiveTime
-                ) from (select * from ({{ base }}) )
-                """.replace("{{ base }}", query),
-                [name, path, args, activity, kind, observed_at, observed_at, observed_at],
-            )
-
-        selected = conn.execute(
-            """
-            select process_name, args, process_path, image_selection,
-                   image_observation_kind
-            from ({{ model }})
-            """.replace("{{ model }}", model)
-        ).fetchone()
-        assert selected == ("python", "refresh", "/usr/bin/python", "refresh", None)
-
-        conn.execute("delete from stg_raw_process where ActivityType = 'Refresh'")
-        selected = conn.execute(
-            """
-            select process_name, args, process_path, image_selection,
-                   image_observation_kind
-            from ({{ model }})
-            """.replace("{{ model }}", model)
-        ).fetchone()
-        assert selected == ("worker", "success", "/opt/worker", "exec_success", "exec_success")
-
-
-def build(env, directory, select=(), timeout=240):
-    CONFIG.validate(env)
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "dbt.cli.main",
-            "--log-path",
-            str(directory / "logs"),
-            "build",
-            "--project-dir",
-            str(ROOT / "wintap_dbt"),
-            "--profiles-dir",
-            str(ROOT / "wintap_dbt"),
-            "--target-path",
-            str(directory / "target"),
-            "--no-partial-parse",
-            *(["--select", *select] if select else []),
-        ],
+def run_dbt(env: dict[str, str], tmp_path: Path, operation: str, *args: str):
+    Path(env["WINTAP_DBT_DATABASE"]).parent.mkdir(parents=True, exist_ok=True)
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    command = [
+        sys.executable,
+        "-m",
+        "dbt.cli.main",
+        "--log-path",
+        str(tmp_path / "logs"),
+        operation,
+        *args,
+        "--project-dir",
+        str(ROOT / "wintap_dbt"),
+        "--profiles-dir",
+        str(ROOT / "wintap_dbt"),
+        "--target-path",
+        str(tmp_path / "target"),
+        "--no-partial-parse",
+    ]
+    return subprocess.run(
+        command,
+        check=False,
         cwd=ROOT,
         env=env,
         capture_output=True,
         text=True,
-        timeout=timeout,
+        timeout=240,
+    )
+
+
+@pytest.mark.parametrize("mode", ["raw", "compacted"])
+def test_local_dbt_selected_mode_builds_with_sparse_hours_and_tcp_udp(tmp_path, mode):
+    raw_root = tmp_path / "dataset" / "raw_sensor"
+    fixtures(raw_root)
+    compacted_root = tmp_path / "dataset" / "compacted"
+    compact = subprocess.run(
+        [
+            "uv",
+            "run",
+            "--project",
+            str(ROOT / "extras/raw-sensor-compact"),
+            "--locked",
+            "raw-sensor-compact",
+            "--source-root",
+            str(raw_root),
+            "--destination-root",
+            str(compacted_root),
+            "--start",
+            "2026-01-01T00:00:00Z",
+            "--end",
+            "2026-01-01T01:00:00Z",
+            "--families",
+            "raw_process",
+            "raw_process_conn_incr",
+            "raw_process_file",
+            "pidstat",
+        ],
+        check=False,
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert compact.returncode == 0, compact.stdout + compact.stderr
+    # A raw-only later-hour row is a sentinel: it must appear only in raw mode.
+    _write(
+        raw_root / "pidstat/dayPK=20260101/hourPK=02/pidstat-extra.parquet",
+        """SELECT TIMESTAMP '2026-01-01 02:01:00' time, 1000::INTEGER uid,
+          43::INTEGER pid, 1::INTEGER cpu_core, 0::INTEGER iodelay_ticks,
+          100::BIGINT vsz_kb, 50::BIGINT rss_kb, 43::BIGINT pid_ns_inode,
+          0.0::FLOAT usr_percent, 0.0::FLOAT system_percent, 0.0::FLOAT guest_percent,
+          0.0::FLOAT wait_percent, 1.0::FLOAT cpu_percent, 0.0::FLOAT minflt_per_sec,
+          0.0::FLOAT majflt_per_sec, 0.1::FLOAT mem_percent, 0.0::FLOAT kb_read_per_sec,
+          0.0::FLOAT kb_write_per_sec, 0.0::FLOAT kb_cancelled_write_per_sec,
+          0.0::FLOAT context_switch_per_sec,
+          0.0::FLOAT nonvoluntary_context_switch_per_sec,
+          'raw-only'::VARCHAR command, 'host'::VARCHAR hostname,
+          ''::VARCHAR cgroup_path,
+          ''::VARCHAR container_runtime, ''::VARCHAR container_id""",
+    )
+    env = env_for(tmp_path, mode, compacted_root)
+    checked = subprocess.run(
+        [sys.executable, "scripts/check_dbt_config.py"],
+        check=False,
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert checked.returncode == 0, checked.stderr
+    operation = run_dbt(
+        env, tmp_path / "preflight", "run-operation", "validate_raw_sensor_source"
+    )
+    assert operation.returncode == 0, operation.stdout + operation.stderr
+    build = run_dbt(
+        env,
+        tmp_path / "build",
+        "build",
+        "--select",
+        "stg_raw_process",
+        "process",
+        "stg_raw_process_conn_incr",
+        "process_conn_incr",
+        "stg_raw_process_file",
+        "process_file",
+        "stg_pidstat_metrics",
+        "pidstat_metrics",
+    )
+    assert build.returncode == 0, build.stdout + build.stderr
+    if mode == "compacted":
+        sql_files = list((tmp_path / "build" / "target" / "compiled").rglob("*.sql"))
+        assert sql_files
+        scans = [path.read_text() for path in sql_files]
+        selected_reads = [text for text in scans if "parquet_scan" in text.lower()]
+        assert selected_reads
+        assert all("union_by_name=false" in text.lower() for text in selected_reads)
+        assert all("hive_partitioning=false" in text.lower() for text in selected_reads)
+        assert all(str(raw_root) not in text for text in selected_reads)
+    with duckdb.connect(env["WINTAP_DBT_DATABASE"], read_only=True) as conn:
+        assert conn.execute("select count(*) from stg_raw_process").fetchone() == (1,)
+        assert conn.execute(
+            "select count(*) from stg_raw_process_conn_incr"
+        ).fetchone() == (2,)
+        assert conn.execute(
+            "select lower(protoPK), count(*) from stg_raw_process_conn_incr "
+            "group by 1 order by 1"
+        ).fetchall() == [("tcp", 1), ("udp", 1)]
+        assert conn.execute("select count(*) from stg_raw_process_file").fetchone() == (
+            1,
+        )
+        assert conn.execute("select count(*) from pidstat_metrics").fetchone() == (
+            2 if mode == "raw" else 1,
+        )
+    if mode == "compacted":
+        assert conn_raw_read_count(env, raw_root) == 1
+
+
+def test_compacted_contract_mismatch_and_absent_window(tmp_path):
+    raw_root = tmp_path / "raw"
+    fixtures(raw_root)
+    root = tmp_path / "compacted"
+    result = subprocess.run(
+        [
+            "uv",
+            "run",
+            "--project",
+            str(ROOT / "extras/raw-sensor-compact"),
+            "--locked",
+            "raw-sensor-compact",
+            "--source-root",
+            str(raw_root),
+            "--destination-root",
+            str(root),
+            "--start",
+            "2026-01-01T00:00:00Z",
+            "--end",
+            "2026-01-01T01:00:00Z",
+            "--families",
+            "raw_process",
+            "raw_process_conn_incr",
+            "raw_process_file",
+            "pidstat",
+        ],
+        check=False,
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=90,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    results = json.loads((directory / "target/run_results.json").read_text())
-    assert all(r["status"] in ("success", "pass") for r in results["results"])
-    return len(results["results"])
-
-
-def snapshot(database, env=None):
-    with duckdb.connect(database, read_only=True) as conn:
-        if env and env["WINTAP_DBT_RAW_SENSOR_DATASET"].startswith("s3://"):
-            # DBT's temporary secret is connection-local. Set up the fresh
-            # verification connection too; no credentials are persisted.
-            conn.load_extension("httpfs")
-            quote = lambda value: "'" + value.replace("'", "''") + "'"
-            endpoint = env["AWS_ENDPOINT_URL"].removeprefix("https://").removeprefix("http://")
-            conn.execute(
-                "create secret (type s3, provider credential_chain, chain 'config', "
-                "profile "
-                + quote(env["AWS_PROFILE"])
-                + ", region "
-                + quote(env["AWS_DEFAULT_REGION"])
-                + ", endpoint "
-                + quote(endpoint)
-                + ", url_style 'path', use_ssl "
-                + env["DUCKDB_USE_SSL"]
-                + ")"
-            )
-        result = {}
-        for schema, table in conn.execute(
-            "select table_schema, table_name from information_schema.tables where table_schema = 'main'"
-        ).fetchall():
-            quoted = '"' + table + '"'
-            description = conn.execute("describe " + quoted).fetchall()
-            cols = [c[0] for c in description]
-            # Only the derived source-object filename is allowed to change.
-            if table in ("stg_pidstat_metrics", "pidstat_metrics"):
-                cols.remove("filename")
-            select = ",".join('"' + c + '"' for c in cols)
-            # Sorted result hashing bounds memory for live pidstat. Sorting is a
-            # test comparison only; neither compaction nor input scans sort rows.
-            reader = conn.execute("select " + select + " from " + quoted + " order by all")
-            digest = hashlib.sha256()
-            count = 0
-            while rows := reader.fetchmany(10000):
-                for row in rows:
-                    digest.update((repr(row) + "\n").encode())
-                count += len(rows)
-            result[table] = (
-                [(c[0], c[1]) for c in description if c[0] in cols],
-                count,
-                digest.hexdigest(),
-            )
-        return result
-
-
-@pytest.mark.skipif(
-    os.environ.get("RAW_COMPACT_DBT_TEST_APPROVED") != "isolated-local",
-    reason="Explicit isolated-local compactor/DBT migration opt-in required",
-)
-def test_full_local_migration(env, tmp_path):
-    seed_fixture(tmp_path / "input/raw_sensor")
-    env.update(
-        WINTAP_DBT_START_DAY="20260101",
-        WINTAP_DBT_START_HOUR="23",
-        WINTAP_DBT_END_DAY="20260102",
-        WINTAP_DBT_END_HOUR="00",
+    env = env_for(tmp_path, "compacted", root)
+    first = next(root.rglob("*.parquet"))
+    with duckdb.connect() as conn:
+        conn.execute("COPY (SELECT 1 AS pid) TO ? (FORMAT PARQUET)", [str(first)])
+    mismatch = run_dbt(
+        env, tmp_path / "mismatch", "build", "--select", "stg_raw_process"
     )
-    baseline = None
-    counts = []
-    for state, start, end in (
-        ("raw", None, None),
-        ("mixed", "2026-01-01T23:00:00Z", "2026-01-02T00:00:00Z"),
-        ("compacted", "2026-01-02T00:00:00Z", "2026-01-02T01:00:00Z"),
-    ):
-        if start:
-            result = subprocess.run(
-                [
-                    "uv",
-                    "run",
-                    "--project",
-                    str(ROOT / "extras/raw-sensor-compact"),
-                    "--locked",
-                    "raw-sensor-compact",
-                    "compact",
-                    "--source-root",
-                    str(tmp_path / "input/raw_sensor"),
-                    "--destination-root",
-                    str(tmp_path / "input/compacted"),
-                    "--start-hour",
-                    start,
-                    "--end-hour",
-                    end,
-                    "--target-size-bytes",
-                    "1000000",
-                    "--delete-source",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=90,
-            )
-            assert result.returncode == 0, result.stdout + result.stderr
-            report = json.loads(result.stdout)
-            assert all(p["row_delta"] == 0 for p in report["partitions"])
-            assert sum(h["source_deleted_objects"] for h in report["hours"]) == 14
-        directory = tmp_path / state
-        env["WINTAP_DBT_DATABASE"] = str(directory / "wintap.duckdb")
-        counts.append(build(env, directory))
-        actual = snapshot(env["WINTAP_DBT_DATABASE"], env)
-        if baseline is None:
-            baseline = actual
-        else:
-            assert actual == baseline, [name for name in actual if actual[name] != baseline[name]]
-    assert not list((tmp_path / "input/raw_sensor").rglob("*.parquet"))
-    assert baseline["process_summary"][1]  # Nonempty gold, not just empty model equivalence.
-    print(
-        json.dumps(
-            {
-                "states": ["raw", "mixed", "compacted"],
-                "build_gates": counts,
-                "equivalent_models": len(baseline),
-                "source_files_deleted": 28,
-            }
+    assert mismatch.returncode != 0
+    assert (
+        "does not match generated fixed v1 catalog" in mismatch.stdout + mismatch.stderr
+    )
+
+    empty = env_for(tmp_path / "empty", "compacted", tmp_path / "empty" / "compacted")
+    empty["WINTAP_DBT_START_HOUR"] = "01"
+    empty["WINTAP_DBT_END_HOUR"] = "01"
+    empty_root = Path(empty["WINTAP_DBT_COMPACTED_ROOT"])
+    empty_root.mkdir(parents=True)
+    # A corrupt object outside the selected hour must not be used for schema
+    # inference or footer validation when the asserted selected window is empty.
+    outside = (
+        empty_root / "raw_process" / "dayPK=20260101" / "hourPK=00" / "bad.parquet"
+    )
+    outside.parent.mkdir(parents=True)
+    outside.write_bytes(b"not parquet and intentionally outside selected window")
+    operation = run_dbt(
+        empty,
+        tmp_path / "empty-preflight",
+        "run-operation",
+        "validate_raw_sensor_source",
+    )
+    assert operation.returncode == 0, operation.stdout + operation.stderr
+    empty_build = run_dbt(
+        empty,
+        tmp_path / "empty-outside-corrupt-build",
+        "build",
+        "--select",
+        "stg_raw_process",
+    )
+    assert empty_build.returncode == 0, empty_build.stdout + empty_build.stderr
+
+    missing_assertion = empty | {"WINTAP_DBT_COMPACTED_WINDOW_VALIDATED": ""}
+    blocked = run_dbt(
+        missing_assertion,
+        tmp_path / "empty-unasserted",
+        "run-operation",
+        "validate_raw_sensor_source",
+    )
+    assert blocked.returncode != 0
+    assert "WINTAP_DBT_COMPACTED_WINDOW_VALIDATED" in (
+        blocked.stdout
+        + blocked.stderr
+        + (tmp_path / "empty-unasserted" / "logs" / "dbt.log").read_text()
+    )
+
+
+def test_asserted_empty_compacted_window_builds_selected_models(tmp_path):
+    raw_root = tmp_path / "dataset" / "raw_sensor"
+    fixtures(raw_root)
+    compacted_root = tmp_path / "dataset" / "compacted"
+    compacted_root.mkdir(parents=True)
+    env = env_for(tmp_path, "compacted", compacted_root)
+    env["WINTAP_DBT_START_HOUR"] = "01"
+    env["WINTAP_DBT_END_HOUR"] = "01"
+    blocked = env | {"WINTAP_DBT_COMPACTED_WINDOW_VALIDATED": "false"}
+    preflight = run_dbt(
+        blocked,
+        tmp_path / "unasserted-empty-window",
+        "run-operation",
+        "validate_raw_sensor_source",
+    )
+    assert preflight.returncode != 0
+    assert "WINTAP_DBT_COMPACTED_WINDOW_VALIDATED" in (
+        preflight.stdout
+        + preflight.stderr
+        + (tmp_path / "unasserted-empty-window" / "logs" / "dbt.log").read_text()
+    )
+    build = run_dbt(
+        env,
+        tmp_path / "absent-hour-build",
+        "build",
+        "--select",
+        "stg_raw_process",
+        "process",
+        "stg_raw_process_conn_incr",
+        "process_conn_incr",
+        "stg_raw_process_file",
+        "process_file",
+        "stg_pidstat_metrics",
+        "pidstat_metrics",
+    )
+    assert build.returncode == 0, build.stdout + build.stderr
+    with duckdb.connect(env["WINTAP_DBT_DATABASE"], read_only=True) as conn:
+        for relation in (
+            "stg_raw_process",
+            "process",
+            "stg_raw_process_conn_incr",
+            "process_conn_incr",
+            "stg_raw_process_file",
+            "process_file",
+            "stg_pidstat_metrics",
+            "pidstat_metrics",
+        ):
+            assert conn.execute(f"select count(*) from {relation}").fetchone() == (0,)
+
+
+def test_compacted_zero_row_shard_build_and_malformed_selected_rejection(tmp_path):
+    import sys
+
+    sys.path.insert(0, str(ROOT / "extras/raw-sensor-compact/src"))
+    from raw_sensor_compact.contracts import CONTRACT_DIGEST, CONTRACT_ID, FAMILIES
+
+    root = tmp_path / "compacted"
+    env = env_for(tmp_path, "compacted", root)
+    env["WINTAP_DBT_START_HOUR"] = "01"
+    env["WINTAP_DBT_END_HOUR"] = "01"
+    fields = FAMILIES["raw_process"].columns
+    columns = ", ".join(
+        f'CAST(NULL AS {field.type}) AS "{field.name}"' for field in fields
+    )
+    shard = root / "raw_process/dayPK=20260101/hourPK=01/empty.parquet"
+    shard.parent.mkdir(parents=True)
+    with duckdb.connect() as conn:
+        conn.execute(
+            f"COPY (SELECT {columns} WHERE false) TO ? (FORMAT PARQUET, KV_METADATA "
+            "{'contract_id': '"
+            + CONTRACT_ID
+            + "', 'contract_digest': '"
+            + CONTRACT_DIGEST
+            + "'})",
+            [str(shard)],
         )
+    build = run_dbt(
+        env,
+        tmp_path / "zero-row-build",
+        "build",
+        "--select",
+        "stg_raw_process",
+        "process",
     )
+    assert build.returncode == 0, build.stdout + build.stderr
+    with duckdb.connect(env["WINTAP_DBT_DATABASE"], read_only=True) as conn:
+        assert conn.execute("select count(*) from stg_raw_process").fetchone() == (0,)
+        assert conn.execute("select count(*) from process").fetchone() == (0,)
+
+    mixed = shard.with_name("mixed-metadata.parquet")
+    with duckdb.connect() as conn:
+        conn.execute(
+            "COPY (SELECT * FROM read_parquet(?)) TO ? (FORMAT PARQUET, KV_METADATA "
+            "{'contract_id': 'raw_sensor_compaction_v1', "
+            "'contract_digest': 'wrong-digest'})",
+            [str(shard), str(mixed)],
+        )
+    mismatch = run_dbt(
+        env, tmp_path / "mixed-metadata-build", "build", "--select", "stg_raw_process"
+    )
+    assert mismatch.returncode != 0
+    assert "does not match generated fixed v1 catalog" in (
+        mismatch.stdout
+        + mismatch.stderr
+        + (tmp_path / "mixed-metadata-build" / "logs" / "dbt.log").read_text()
+    )
+    mixed.unlink()
+
+    wrong_schema = shard.with_name("wrong-schema.parquet")
+    with duckdb.connect() as conn:
+        conn.execute(
+            "COPY (SELECT 1::INTEGER AS unexpected) TO ? (FORMAT PARQUET, KV_METADATA "
+            "{'contract_id': '"
+            + CONTRACT_ID
+            + "', 'contract_digest': '"
+            + CONTRACT_DIGEST
+            + "'})",
+            [str(wrong_schema)],
+        )
+    schema_mismatch = run_dbt(
+        env,
+        tmp_path / "schema-mismatch-build",
+        "build",
+        "--select",
+        "stg_raw_process",
+    )
+    assert schema_mismatch.returncode != 0
+    assert "schema differs from generated v1 catalog" in (
+        schema_mismatch.stdout
+        + schema_mismatch.stderr
+        + (tmp_path / "schema-mismatch-build" / "logs" / "dbt.log").read_text()
+    )
+    wrong_schema.unlink()
+
+    unknown = root / "unsupported_family/dayPK=20260101/hourPK=01/unknown.parquet"
+    unknown.parent.mkdir(parents=True)
+    with duckdb.connect() as conn:
+        conn.execute(
+            "COPY (SELECT 1 AS unexpected) TO ? (FORMAT PARQUET)", [str(unknown)]
+        )
+    unsupported = run_dbt(
+        env,
+        tmp_path / "unsupported-route",
+        "build",
+        "--select",
+        "stg_raw_process",
+    )
+    assert unsupported.returncode != 0
+    assert "Unsupported compacted v1 family" in (
+        unsupported.stdout
+        + unsupported.stderr
+        + (tmp_path / "unsupported-route" / "logs" / "dbt.log").read_text()
+    )
+    unknown.unlink()
+
+    shard.write_bytes(b"broken parquet in the selected compacted hour")
+    malformed = run_dbt(
+        env, tmp_path / "malformed-selected", "build", "--select", "stg_raw_process"
+    )
+    assert malformed.returncode != 0
+    log = (tmp_path / "malformed-selected" / "logs" / "dbt.log").read_text()
+    assert "parquet" in (malformed.stdout + malformed.stderr + log).lower()
+
+
+def conn_raw_read_count(env, raw_root: Path) -> int:
+    # The compacted DBT build may not touch this root; retained raw input remains
+    # present and readable, while input SQL is checked independently below.
+    with duckdb.connect() as conn:
+        return conn.execute(
+            "SELECT count(*) FROM read_parquet(?, hive_partitioning=true)",
+            [str(raw_root / "raw_process/**/*.parquet")],
+        ).fetchone()[0]
+
+
+def test_offline_config_rejects_invalid_mode_and_overlapping_roots(tmp_path):
+    raw_root = tmp_path / "dataset" / "raw_sensor"
+    fixtures(raw_root)
+    compacted_root = tmp_path / "dataset" / "compacted"
+    env = env_for(tmp_path, "raw", compacted_root)
+    command = [sys.executable, "scripts/check_dbt_config.py"]
+
+    invalid_mode = env | {"WINTAP_DBT_INPUT_MODE": "both"}
+    result = subprocess.run(
+        command, check=False, cwd=ROOT, env=invalid_mode, capture_output=True, text=True
+    )
+    assert result.returncode != 0
+    assert "must be raw or compacted" in result.stderr
+
+    unasserted = env | {
+        "WINTAP_DBT_INPUT_MODE": "compacted",
+        "WINTAP_DBT_COMPACTED_WINDOW_VALIDATED": "",
+    }
+    result = subprocess.run(
+        command, check=False, cwd=ROOT, env=unasserted, capture_output=True, text=True
+    )
+    assert result.returncode != 0
+    assert "COMPACTED_WINDOW_VALIDATED=true" in result.stderr
+
+    for root in (raw_root, raw_root / "nested", raw_root.parent):
+        overlapping = env | {
+            "WINTAP_DBT_INPUT_MODE": "compacted",
+            "WINTAP_DBT_COMPACTED_ROOT": str(root),
+        }
+        result = subprocess.run(
+            command,
+            check=False,
+            cwd=ROOT,
+            env=overlapping,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode != 0
+        assert "separate from the raw_sensor root" in result.stderr
+
+
+def test_local_cli_rejects_invalid_range_without_output(tmp_path):
+    source = tmp_path / "raw"
+    source.mkdir()
+    destination = tmp_path / "compact"
+    result = subprocess.run(
+        [
+            "uv",
+            "run",
+            "--project",
+            str(ROOT / "extras/raw-sensor-compact"),
+            "--locked",
+            "raw-sensor-compact",
+            "--source-root",
+            str(source),
+            "--destination-root",
+            str(destination),
+            "--start",
+            "2026-01-01T00:30:00Z",
+            "--end",
+            "2026-01-01T01:00:00Z",
+            "--families",
+            "raw_process",
+        ],
+        check=False,
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert result.returncode == 2
+    assert "Hours must use YYYY-MM-DDTHH:00:00Z" in result.stderr
+    assert not destination.exists()
+
+
+def test_generated_dbt_catalog_matches_writer_contract():
+    result = subprocess.run(
+        [
+            "uv",
+            "run",
+            "--project",
+            str(ROOT / "extras/raw-sensor-compact"),
+            "--locked",
+            "python",
+            "scripts/generate_dbt_compaction_catalog.py",
+            "--check",
+        ],
+        check=False,
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

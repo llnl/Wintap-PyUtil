@@ -29,8 +29,8 @@ select
     filename
 from parquet_scan(
     {{ raw_sensor_partition_globs_sql('pidstat') }},
-    hive_partitioning=1,
-    union_by_name=true,
+    hive_partitioning={{ 'false' if input_mode() == 'compacted' else '1' }},
+    union_by_name={{ 'false' if input_mode() == 'compacted' else 'true' }},
     filename=true
 )
 where {{ partition_filter() }}
