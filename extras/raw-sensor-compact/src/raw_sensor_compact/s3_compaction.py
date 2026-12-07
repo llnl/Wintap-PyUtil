@@ -6,6 +6,7 @@ import json
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from urllib.parse import urlsplit
 
@@ -16,12 +17,7 @@ from botocore.config import Config
 from .config import CompactionError
 from .contracts import CONTRACT_DIGEST, CONTRACT_ID, FAMILIES, projection_sql
 from .local_compaction import (
-    _footer_columns,
     _grouped_projection_query,
-    _output_optional_fields,
-    _output_validation_counts_for_path,
-    _validation_sql,
-    _variant_counts,
 )
 
 
@@ -32,7 +28,6 @@ class TaskLimits:
         max_files,
         max_input_bytes,
         max_output_bytes,
-        max_footer_bytes,
         max_task_seconds,
         max_list_pages,
         max_task_requests=128,
@@ -42,7 +37,6 @@ class TaskLimits:
         self.max_files = max_files
         self.max_input_bytes = max_input_bytes
         self.max_output_bytes = max_output_bytes
-        self.max_footer_bytes = max_footer_bytes
         self.max_task_seconds = max_task_seconds
         self.max_list_pages = max_list_pages
         self.max_task_requests = max_task_requests
@@ -56,7 +50,6 @@ class TaskLimits:
             self.max_files,
             self.max_input_bytes,
             self.max_output_bytes,
-            self.max_footer_bytes,
             self.max_task_seconds,
             self.max_list_pages,
             self.max_task_requests,
@@ -66,9 +59,10 @@ class TaskLimits:
         if any(type(value) is not int or value <= 0 for value in values):
             raise CompactionError("S3 task limits must be positive integers")
         self.started = time.monotonic()
-        self.requests = self.pages = self.footer_bytes = 0
+        self.requests = self.pages = 0
         self.copy_attempted = False
         self.stage = "inventory"
+        self.phase_timings = {}
 
     def check(self):
         if time.monotonic() - self.started >= self.max_task_seconds:
@@ -227,40 +221,6 @@ def _secret(conn, session, *, profile, region, resolved=False):
         raise error from None
 
 
-def _read_probe(conn, session, uri, *, profile, region, resolved=False):
-    try:
-        conn.execute("SELECT * FROM read_parquet(?) LIMIT 0", [uri]).fetchall()
-    except Exception as exc:
-        if not _auth_error(exc):
-            if _access_denied(exc):
-                raise CompactionError(
-                    "DuckDB S3 read was denied by configured credentials; "
-                    "no STS or credential fallback was attempted"
-                ) from None
-            raise CompactionError(
-                "DuckDB S3 read failed; no STS or credential fallback was attempted"
-            ) from None
-        if not resolved:
-            try:
-                _secret(conn, session, profile=profile, region=region, resolved=True)
-            except CompactionError:
-                error = CompactionError(
-                    "DuckDB credential chain failed and resolved credentials "
-                    "could not be configured"
-                )
-                error.credential_resolution_failure = True
-                raise error from None
-            resolved = True
-        try:
-            conn.execute("SELECT * FROM read_parquet(?) LIMIT 0", [uri]).fetchall()
-        except Exception:
-            raise CompactionError(
-                "DuckDB S3 authentication failed using configured and resolved "
-                "credentials"
-            ) from None
-    return resolved
-
-
 def _configure_secret(conn, session, *, profile, region):
     try:
         _secret(conn, session, profile=profile, region=region)
@@ -297,9 +257,10 @@ class _QueryDeadline:
 
 
 class _DeadlineResult:
-    def __init__(self, result, limits):
+    def __init__(self, result, limits, connection):
         self._result = result
         self._limits = limits
+        self._connection = connection
 
     def _fetch(self, method, *args, **kwargs):
         self._limits.check()
@@ -310,10 +271,6 @@ class _DeadlineResult:
             result = method(*args, **kwargs)
         self._limits.check()
         return result
-
-    @property
-    def _connection(self):
-        return self._limits.connection
 
     def fetchall(self):
         return self._fetch(self._result.fetchall)
@@ -346,12 +303,82 @@ class _DeadlineConnection:
         with _QueryDeadline(self._connection, deadline):
             result = self._connection.execute(*args, **kwargs)
         self._limits.check()
-        self._limits.connection = self._connection
-        return _DeadlineResult(result, self._limits)
+        return _DeadlineResult(result, self._limits, self._connection)
+
+    def cursor(self):
+        return _DeadlineConnection(self._connection.cursor(), self._limits)
+
+    def close(self):
+        self._connection.close()
+
+    def interrupt(self):
+        self._connection.interrupt()
 
 
 def _sql_string(value):
     return "'" + str(value).replace("'", "''") + "'"
+
+
+def _match_file_metadata(by_file, uris, index):
+    uri = uris[index]
+    return by_file.get(uri, [])
+
+
+def _metadata_lanes(conn, uris, concurrency, query):
+    """Run bounded independent-cursor metadata queries over disjoint URI chunks."""
+    if not uris:
+        return []
+    if type(concurrency) is not int or concurrency <= 0:
+        raise CompactionError("Metadata concurrency must be a positive integer")
+    lanes = min(concurrency, 32, len(uris))
+    base, remainder = divmod(len(uris), lanes)
+    chunks, offset = [], 0
+    for index in range(lanes):
+        size = base + (index < remainder)
+        chunks.append(uris[offset : offset + size])
+        offset += size
+
+    active, active_lock = set(), threading.Lock()
+    cancelled = threading.Event()
+
+    def inspect(chunk):
+        cursor = conn.cursor()
+        with active_lock:
+            active.add(cursor)
+        try:
+            if cancelled.is_set():
+                raise CompactionError("Metadata lane cancelled after peer failure")
+            return query(cursor, chunk)
+        finally:
+            with active_lock:
+                active.discard(cursor)
+            close = getattr(cursor, "close", None)
+            if close:
+                close()
+
+    results = []
+    with ThreadPoolExecutor(
+        max_workers=lanes, thread_name_prefix="s3-metadata"
+    ) as pool:
+        futures = [pool.submit(inspect, chunk) for chunk in chunks]
+        try:
+            for future in as_completed(futures):
+                results.extend(future.result())
+        except Exception:
+            cancelled.set()
+            for future in futures:
+                future.cancel()
+            with active_lock:
+                running = tuple(active)
+            for cursor in running:
+                interrupt = getattr(cursor, "interrupt", None)
+                if interrupt:
+                    try:
+                        interrupt()
+                    except Exception:
+                        pass
+            raise
+    return results
 
 
 def _prefix(family, hour):
@@ -453,72 +480,261 @@ def _identity(items):
     return identities
 
 
-def _footer_budget(client, bucket, item, limits):
-    if type(limits.max_footer_bytes) is not int or limits.max_footer_bytes <= 0:
-        raise CompactionError("Parquet footer byte budget must be positive")
-    size = int(item["Size"])
-    if size < 8:
-        raise CompactionError("Source Parquet object is too small")
-    limits.request()
+def _s3_footer_columns(conn, uris, concurrency=8):
+    """Read schemas in bounded independent-cursor metadata lanes."""
+    if not uris:
+        return {}
     try:
-        tail = client.get_object(
-            Bucket=bucket,
-            Key=item["Key"],
-            IfMatch=item["ETag"],
-            Range=f"bytes={size - 8}-{size - 1}",
+        rows = _metadata_lanes(
+            conn,
+            uris,
+            concurrency,
+            lambda cursor, chunk: cursor.execute(
+                "SELECT * FROM parquet_schema(?)", [chunk]
+            ).fetchall(),
         )
-        trailer = tail["Body"].read(8)
     except Exception as exc:
-        raise _sdk_failure(exc, "GET") from None
-    limits.footer_bytes += len(trailer)
-    if len(trailer) != 8 or tail.get("ContentLength", 8) != 8 or trailer[4:] != b"PAR1":
-        raise CompactionError("Source object has an invalid Parquet trailer")
-    footer_size = int.from_bytes(trailer[:4], "little")
-    if footer_size <= 0 or footer_size + 8 > size:
-        raise CompactionError("Source Parquet footer length is invalid")
-    if limits.footer_bytes + footer_size > limits.max_footer_bytes:
-        raise CompactionError("Parquet footer byte budget exceeded")
-    limits.request()
-    try:
-        footer = client.get_object(
-            Bucket=bucket,
-            Key=item["Key"],
-            IfMatch=item["ETag"],
-            Range=f"bytes={size - footer_size - 8}-{size - 9}",
-        )
-        body = footer["Body"].read(footer_size)
-    except Exception as exc:
-        raise _sdk_failure(exc, "GET") from None
-    limits.footer_bytes += len(body)
-    if (
-        len(body) != footer_size
-        or footer.get("ContentLength", footer_size) != footer_size
-        or limits.footer_bytes > limits.max_footer_bytes
-    ):
-        raise CompactionError("Parquet footer transfer exceeded its byte budget")
-
-
-def _check_source_head(client, bucket, item, limits):
-    limits.request()
-    try:
-        head = client.head_object(Bucket=bucket, Key=item["Key"], IfMatch=item["ETag"])
-    except Exception as exc:
+        error = CompactionError("DuckDB could not inspect S3 Parquet schemas")
+        error.auth_fallback_allowed = _auth_error(exc)
+        raise error from None
+    by_file = {}
+    for row in rows:
+        by_file.setdefault(row[0], []).append(row)
+    result = {}
+    aliases = {
+        "TIMESTAMP WITH TIME ZONE": "TIMESTAMPTZ",
+        "TIMESTAMP WITHOUT TIME ZONE": "TIMESTAMP",
+    }
+    for index, uri in enumerate(uris):
+        fields = _match_file_metadata(by_file, uris, index)
+        if not fields:
+            raise CompactionError("Unable to inspect Parquet footer")
+        try:
+            root_count = fields[0][5]
+        except (IndexError, TypeError):
+            raise CompactionError("Malformed Parquet footer field listing") from None
         if (
-            getattr(exc, "response", {})
-            .get("ResponseMetadata", {})
-            .get("HTTPStatusCode")
-            == 412
+            type(root_count) is not int
+            or root_count < 0
+            or len(fields) != root_count + 1
+            or fields[0][5] != root_count
         ):
-            raise CompactionError("S3 source changed after inventory") from None
-        raise _sdk_failure(exc, "HEAD") from None
-    modified = head.get("LastModified")
-    if (
-        type(head.get("ContentLength")) is not int
-        or head["ContentLength"] != item["Size"]
-        or head.get("ETag") != item["ETag"]
-        or modified != item["LastModified"]
+            raise CompactionError("Malformed Parquet footer field listing")
+        names = []
+        columns = []
+        for row in fields[1 : root_count + 1]:
+            name, physical, children = row[1], row[2], row[5]
+            logical, dtype = row[10] or "", row[11]
+            nested = any(
+                marker in str(logical).upper() for marker in ("STRUCT(", "MAP(", "[]")
+            )
+            if (
+                not isinstance(name, str)
+                or (children is not None and children != 0)
+                or nested
+                or not isinstance(dtype, str)
+            ):
+                raise CompactionError(
+                    "Nested or invalid Parquet input fields are unsupported"
+                )
+            dtype = aliases.get(dtype.upper(), dtype.upper())
+            _validate_physical_annotation(physical, logical, row[6], dtype)
+            names.append(name)
+            columns.append((name, dtype))
+        if len({name.casefold() for name in names}) != len(names):
+            raise CompactionError("Duplicate or case-colliding input columns")
+        result[uri] = columns
+    if len(result) != len(uris):
+        raise CompactionError("DuckDB returned duplicate S3 Parquet schema identities")
+    return result
+
+
+def _validate_physical_annotation(physical, logical, converted, dtype):
+    physical_types = {
+        "BOOLEAN": "BOOLEAN",
+        "INTEGER": "INT32",
+        "UINTEGER": "INT32",
+        "BIGINT": "INT64",
+        "FLOAT": "FLOAT",
+        "VARCHAR": "BYTE_ARRAY",
+        "TIMESTAMP": "INT64",
+        "TIMESTAMPTZ": "INT64",
+    }
+    if dtype not in physical_types or physical != physical_types[dtype]:
+        raise CompactionError("Unsupported Parquet physical type annotation")
+    converted_annotations = {
+        "BOOLEAN": {None},
+        "INTEGER": {None, "INT_32"},
+        "UINTEGER": {"UINT_32"},
+        "BIGINT": {None, "INT_64"},
+        "FLOAT": {None},
+        "VARCHAR": {"UTF8", "STRING"},
+        "TIMESTAMP": {"TIMESTAMP_MICROS"},
+        "TIMESTAMPTZ": {"TIMESTAMP_MICROS"},
+    }
+    if converted not in converted_annotations[dtype]:
+        raise CompactionError("Unsupported Parquet converted type annotation")
+    if dtype in {"TIMESTAMP", "TIMESTAMPTZ"}:
+        expected_adjustment = (
+            "isAdjustedToUTC=0" if dtype == "TIMESTAMP" else "isAdjustedToUTC=1"
+        )
+        if expected_adjustment not in str(logical or ""):
+            raise CompactionError("Unsupported timestamp logical type annotation")
+
+
+def _output_footer_checks(conn, uris, family, concurrency=8):
+    """Check output physical schemas, nullability, and contract metadata in lanes."""
+    try:
+        rows = _metadata_lanes(
+            conn,
+            uris,
+            concurrency,
+            lambda cursor, chunk: cursor.execute(
+                "SELECT * FROM parquet_schema(?)", [chunk]
+            ).fetchall(),
+        )
+    except Exception:
+        raise CompactionError("Unable to inspect S3 output Parquet schemas") from None
+    expected = [(column.name, column.type) for column in FAMILIES[family].columns]
+    by_file = {}
+    for row in rows:
+        by_file.setdefault(row[0], []).append(row)
+    for index, _uri in enumerate(uris):
+        fields = _match_file_metadata(by_file, uris, index)
+        if not fields:
+            raise CompactionError("Unable to inspect S3 output Parquet footer")
+        try:
+            root_count = fields[0][5]
+        except (IndexError, TypeError):
+            raise CompactionError("Malformed S3 output footer field listing") from None
+        if (
+            type(root_count) is not int
+            or root_count != len(expected)
+            or len(fields) != root_count + 1
+            or fields[0][5] != root_count
+        ):
+            raise CompactionError("S3 output footer field count differs from contract")
+        aliases = {
+            "TIMESTAMP WITH TIME ZONE": "TIMESTAMPTZ",
+            "TIMESTAMP WITHOUT TIME ZONE": "TIMESTAMP",
+        }
+        actual = [
+            (row[1], aliases.get((row[11] or "").upper(), (row[11] or "").upper()))
+            for row in fields[1:]
+        ]
+        if actual != expected:
+            raise CompactionError("S3 output schema differs from family contract")
+        for row, (_, dtype) in zip(fields[1:], expected, strict=True):
+            _validate_physical_annotation(row[2], row[10] or "", row[6], dtype)
+        repetition = {row[1]: row[4] for row in fields[1:]}
+        if set(repetition) != {name for name, _ in expected} or any(
+            repetition[name] != "OPTIONAL" for name, _ in expected
+        ):
+            raise CompactionError("S3 output fields are not physically OPTIONAL")
+    try:
+        metadata_rows = _metadata_lanes(
+            conn,
+            uris,
+            concurrency,
+            lambda cursor, chunk: cursor.execute(
+                "SELECT * FROM parquet_kv_metadata(?)", [chunk]
+            ).fetchall(),
+        )
+    except Exception:
+        raise CompactionError("Unable to inspect S3 output contract metadata") from None
+    metadata = {}
+    for row in metadata_rows:
+        if (
+            len(row) >= 3
+            and isinstance(row[1], (bytes, bytearray))
+            and isinstance(row[2], (bytes, bytearray))
+        ):
+            file_name, key, value = row[:3]
+        else:
+            raise CompactionError("Malformed S3 output contract metadata")
+        metadata.setdefault(file_name, {})[key.decode()] = value.decode()
+    for index, _uri in enumerate(uris):
+        values = _match_file_metadata(metadata, uris, index)
+        if not values or (
+            values.get("contract_id") != CONTRACT_ID
+            or values.get("contract_digest") != CONTRACT_DIGEST
+        ):
+            raise CompactionError("S3 output contract footer identity differs")
+
+
+def _parquet_row_count(conn, uris, concurrency=8):
+    """Sum row-group counts from Parquet metadata without reading payload pages."""
+    if not uris:
+        return 0
+    counts = _metadata_lanes(
+        conn,
+        uris,
+        concurrency,
+        lambda cursor, chunk: [
+            cursor.execute(
+                "SELECT sum(row_group_num_rows) FROM ("
+                "SELECT file_name, row_group_id, "
+                "max(row_group_num_rows) AS row_group_num_rows "
+                "FROM parquet_metadata(?) GROUP BY file_name, row_group_id)",
+                [chunk],
+            ).fetchone()[0]
+        ],
+    )
+    return sum(count or 0 for count in counts)
+
+
+def _source_row_count_and_partition_check(
+    conn, family, groups, *, day, hour, network_family, concurrency=8
+):
+    """Count from footers and validate only physical partition/protocol columns."""
+    branches, parameters = [], []
+    source_rows = _parquet_row_count(
+        conn, [uri for files in groups.values() for uri in files], concurrency
+    )
+    for (protocol, columns), files in sorted(
+        groups.items(), key=lambda item: (item[0][0] or "", item[0][1])
     ):
-        raise CompactionError("S3 source changed after inventory")
+        names = {name for name, _ in columns}
+        invalid_terms = []
+        for name, expected in (("dayPK", day), ("hourPK", hour)):
+            if name in names:
+                invalid_terms.append(
+                    f"CASE WHEN {name} IS NULL OR "
+                    f"{name} <> {_sql_string(expected)} THEN 1 ELSE 0 END"
+                )
+        if "protoPK" in names:
+            if not network_family:
+                raise CompactionError("Unexpected physical protocol field")
+            invalid_terms.append(
+                "CASE WHEN protoPK IS NULL OR "
+                f"protoPK <> {_sql_string(protocol)} THEN 1 ELSE 0 END"
+            )
+        if network_family and "Protocol" in names:
+            invalid_terms.append(
+                "CASE WHEN Protocol IS NOT NULL AND "
+                f"lower(Protocol) <> {_sql_string(protocol)} THEN 1 ELSE 0 END"
+            )
+        if not invalid_terms:
+            continue
+        projection = ", ".join(
+            f'"{name}"'
+            for name in ("dayPK", "hourPK", "protoPK", "Protocol")
+            if name in names
+        )
+        branches.append(
+            "SELECT coalesce(sum(" + " + ".join(invalid_terms) + "), 0) "
+            f"FROM (SELECT {projection} "
+            "FROM read_parquet(?, hive_partitioning=false))"
+        )
+        parameters.append(files)
+    if branches:
+        query = " UNION ALL ".join(f"({branch})" for branch in branches)
+        rows = conn.execute(query, parameters).fetchall()
+        if any(row[0] for row in rows):
+            raise CompactionError(
+                "Source partition or protocol values conflict with path"
+            )
+    return source_rows
 
 
 def _objects_at(client, bucket, prefix, limits, *, output=False, network_source=False):
@@ -537,13 +753,6 @@ def _objects_at(client, bucket, prefix, limits, *, output=False, network_source=
             "Hourly S3 prefix contains unsupported non-Parquet objects"
         )
     return items, size
-
-
-def _assert_inventory(expected, actual):
-    expected_identity = _identity(expected)
-    actual_identity = _identity(actual)
-    if expected_identity != actual_identity:
-        raise CompactionError("S3 object inventory changed during task")
 
 
 def _inventory_snapshot(items):
@@ -654,6 +863,10 @@ def append_jsonl(path, record):
         "duckdb_http_requests",
         "source_object_bytes",
         "output_stored_bytes",
+        "phase_timings_seconds",
+        "validation_assurance",
+        "payload_value_checks",
+        "variant_counts_assurance",
     }
     record = {key: value for key, value in record.items() if key in allowed}
     with open(path, "a", encoding="utf-8") as stream:
@@ -671,6 +884,7 @@ def _compact_s3_hour(
     target_size_bytes,
     *,
     threads=2,
+    metadata_concurrency=8,
     memory_limit="2GB",
     temp_directory=None,
     temp_limit="8GB",
@@ -696,8 +910,8 @@ def _compact_s3_hour(
         raise CompactionError("Target size must be a positive integer")
     if type(threads) is not int or threads <= 0:
         raise CompactionError("Thread count must be a positive integer")
-    if limits.max_footer_bytes < 8:
-        raise CompactionError("Parquet footer budget must allow at least one trailer")
+    if type(metadata_concurrency) is not int or metadata_concurrency <= 0:
+        raise CompactionError("Metadata concurrency must be a positive integer")
     if (
         hour.tzinfo is None
         or hour.utcoffset() is None
@@ -714,12 +928,16 @@ def _compact_s3_hour(
     output_prefix = "/".join(x for x in (dp, _prefix(family, hour)) if x)
     if not output_prefix.endswith("/") or not source_prefix.endswith("/"):
         raise CompactionError("S3 hour prefixes must end with a path separator")
+    phase_started = time.monotonic()
     if _existing_output(client, db, output_prefix, limits):
         return {
             "status": "skipped_existing",
             "family": family,
             "dayPK": hour.strftime("%Y%m%d"),
             "hourPK": hour.strftime("%H"),
+            "phase_timings_seconds": {
+                "inventory": round(time.monotonic() - phase_started, 3)
+            },
         }
     if sb == db and (
         source_prefix == output_prefix
@@ -731,12 +949,30 @@ def _compact_s3_hour(
     source_items, source_bytes = _objects_at(
         client, sb, source_prefix, limits, network_source=network_family
     )
+    inventory_seconds = time.monotonic() - phase_started
     if not source_items:
         return {
             "status": "empty",
             "family": family,
             "dayPK": hour.strftime("%Y%m%d"),
             "hourPK": hour.strftime("%H"),
+            "source_files": 0,
+            "source_bytes": 0,
+            "source_rows": 0,
+            "output_files": 0,
+            "output_bytes": 0,
+            "output_rows": 0,
+            "contract_id": CONTRACT_ID,
+            "contract_digest": CONTRACT_DIGEST,
+            "variant_counts": [],
+            "variant_counts_assurance": "not_performed; empty source",
+            "payload_value_checks": "not_performed; empty source",
+            "boto_footer_bytes": 0,
+            "boto_s3_operations": limits.requests,
+            "source_object_bytes": 0,
+            "output_stored_bytes": 0,
+            "phase_timings_seconds": {"inventory": round(inventory_seconds, 3)},
+            "validation_assurance": "empty_source; no payload validation required",
         }
     source_snapshot = _inventory_snapshot(source_items)
     limits.stage = "httpfs_setup"
@@ -744,6 +980,9 @@ def _compact_s3_hour(
         raise CompactionError("S3 source inventory exceeds task bounds")
     grouped = {}
     source_uris = []
+    phase_timings = limits.phase_timings
+    phase_timings["inventory"] = round(inventory_seconds, 3)
+    setup_started = time.monotonic()
     with duckdb.connect(":memory:", config={"threads": threads}) as raw_conn:
         conn = _DeadlineConnection(raw_conn, limits)
         try:
@@ -761,37 +1000,40 @@ def _compact_s3_hour(
         )
         conn.execute(f"SET http_timeout = {max(1, min(4, limits.max_task_seconds))}")
         conn.execute("SET http_retries = 0")
-        conn.execute("SET s3_list_concurrency = 4")
-        conn.execute("SET http_client_pool_capacity = 8")
+        # Keep DuckDB's shared HTTP pool useful for independent metadata lanes.
+        # read_ahead_depth remains at DuckDB's memory-aware default (-1).
+        conn.execute(f"SET async_threads = {min(max(16, threads * 4), 32)}")
+        conn.execute(f"SET s3_list_concurrency = {min(max(4, threads), 16)}")
         conn.execute(f"SET memory_limit = {_sql_string(memory_limit)}")
         if temp_directory:
             conn.execute(f"SET temp_directory = {_sql_string(temp_directory)}")
         conn.execute(f"SET max_temp_directory_size = {_sql_string(temp_limit)}")
+        phase_timings["httpfs_setup"] = round(time.monotonic() - setup_started, 3)
         limits.stage = "source_schema_and_projection"
+        schema_started = time.monotonic()
+        phase_timings["source_schema"] = 0.0
+        schema_fallback = False
         for item in source_items:
             limits.check()
             if not item.get("ETag") or item.get("LastModified") is None:
                 raise CompactionError("Source inventory lacks stable object identity")
-            _footer_budget(client, sb, item, limits)
             uri = f"s3://{sb}/{item['Key']}"
-            if not uri.endswith(".parquet"):
+            if not uri.lower().endswith(".parquet"):
                 raise CompactionError("Source inventory contains a non-Parquet object")
             source_uris.append(uri)
-            try:
-                resolved_secret = _read_probe(
-                    conn,
-                    session,
-                    uri,
-                    profile=profile,
-                    region=region,
-                    resolved=resolved_secret,
-                )
-            except CompactionError:
+        try:
+            schemas = _s3_footer_columns(conn, source_uris, metadata_concurrency)
+        except CompactionError as exc:
+            if not getattr(exc, "auth_fallback_allowed", False) or resolved_secret:
                 raise
-            except Exception:
-                raise CompactionError("DuckDB S3 source schema probe failed") from None
-            _check_source_head(client, sb, item, limits)
-            columns = _footer_columns(conn, uri)
+            _secret(conn, session, profile=profile, region=region, resolved=True)
+            resolved_secret = True
+            schema_fallback = True
+            schemas = _s3_footer_columns(conn, source_uris, metadata_concurrency)
+        except Exception:
+            raise CompactionError("DuckDB S3 source schema inspection failed") from None
+        for item, uri in zip(source_items, source_uris, strict=True):
+            columns = schemas[uri]
             proto = None
             rel = item["Key"][len(source_prefix) :].lstrip("/")
             if family == "raw_process_conn_incr":
@@ -812,52 +1054,32 @@ def _compact_s3_hour(
                 hour=hour.strftime("%H"),
                 protocol=proto,
             )
-            for partition_name, expected in (
-                ("dayPK", hour.strftime("%Y%m%d")),
-                ("hourPK", hour.strftime("%H")),
-                ("protoPK", proto),
-            ):
-                names = {name for name, _ in columns}
-                if partition_name in names:
-                    if dict(columns)[partition_name] != "VARCHAR":
-                        raise CompactionError(
-                            "Physical partition fields must be VARCHAR"
-                        )
-                    values = conn.execute(
-                        f'SELECT DISTINCT CAST("{partition_name}" AS VARCHAR) '
-                        "FROM read_parquet(?, hive_partitioning=false)",
-                        [uri],
-                    ).fetchall()
-                    if any(
-                        value[0] is None or value[0] != expected for value in values
-                    ):
-                        raise CompactionError(
-                            "Physical partition field conflicts with source path"
-                        )
-            if proto and "Protocol" in {name for name, _ in columns}:
-                values = conn.execute(
-                    'SELECT DISTINCT "Protocol" FROM read_parquet(?, '
-                    "hive_partitioning=false) "
-                    'WHERE "Protocol" IS NOT NULL',
-                    [uri],
-                ).fetchall()
-                if any(str(value[0]).casefold() != proto for value in values):
-                    raise CompactionError(
-                        "Protocol payload conflicts with source partition"
-                    )
             grouped.setdefault((proto, tuple(columns)), []).append(uri)
+        if schema_fallback:
+            phase_timings["credential_fallback_used"] = True
+        phase_timings["source_schema"] = round(time.monotonic() - schema_started, 3)
         query, params = _grouped_projection_query(
             family, grouped, day=hour.strftime("%Y%m%d"), hour=hour.strftime("%H")
         )
-        contract_columns = [c.name for c in FAMILIES[family].columns]
-        validation_sql = _validation_sql(contract_columns)
-        source_counts = conn.execute(
-            f"SELECT {validation_sql} FROM ({query})", params
-        ).fetchone()
+        scan_started = time.monotonic()
+        source_rows = _source_row_count_and_partition_check(
+            conn,
+            family,
+            grouped,
+            day=hour.strftime("%Y%m%d"),
+            hour=hour.strftime("%H"),
+            network_family=network_family,
+            concurrency=metadata_concurrency,
+        )
+        phase_timings["source_validation"] = round(time.monotonic() - scan_started, 3)
+        inventory_recheck_started = time.monotonic()
         current, _ = _objects_at(
             client, sb, source_prefix, limits, network_source=network_family
         )
         _assert_inventory_snapshot(source_snapshot, current)
+        phase_timings["source_inventory_recheck"] = round(
+            time.monotonic() - inventory_recheck_started, 3
+        )
         limits.check()
         exists = _existing_output(client, db, output_prefix, limits)
         if exists:
@@ -879,6 +1101,7 @@ def _compact_s3_hour(
         )
         limits.copy_attempted = True
         limits.stage = "copy"
+        copy_started = time.monotonic()
         try:
             copy_result = conn.execute(copy_sql, params).fetchall()
         except Exception:
@@ -894,8 +1117,13 @@ def _compact_s3_hour(
                 "hourPK": hour.strftime("%H"),
             }
             raise error from None
+        phase_timings["copy"] = round(time.monotonic() - copy_started, 3)
+        output_inventory_started = time.monotonic()
         out_items, out_bytes = _objects_at(
             client, db, output_prefix, limits, output=True
+        )
+        phase_timings["output_inventory"] = round(
+            time.monotonic() - output_inventory_started, 3
         )
         _check_output_budget(out_items, out_bytes, limits)
         if not copy_result or len(copy_result[0]) < 2:
@@ -935,56 +1163,15 @@ def _compact_s3_hour(
             raise error
         output_uris = [f"s3://{db}/{item['Key']}" for item in out_items]
         limits.stage = "output_validation"
-        metadata_sql = (
-            "SELECT count(*) FROM read_parquet(?, hive_partitioning=false, "
-            "union_by_name=false)"
+        output_validation_started = time.monotonic()
+        out_count = _parquet_row_count(conn, output_uris, metadata_concurrency)
+        _output_footer_checks(conn, output_uris, family, metadata_concurrency)
+        if out_count != source_rows:
+            raise CompactionError("S3 source/output row counts differ")
+        phase_timings["output_validation"] = round(
+            time.monotonic() - output_validation_started, 3
         )
-        out_count = sum(
-            conn.execute(metadata_sql, [[uri]]).fetchone()[0] for uri in output_uris
-        )
-        out_counts = None
-        for uri in output_uris:
-            limits.check()
-            counts = _output_validation_counts_for_path(conn, validation_sql, uri)
-            out_counts = (
-                tuple(counts)
-                if out_counts is None
-                else tuple(
-                    (a or 0) + (b or 0) for a, b in zip(out_counts, counts, strict=True)
-                )
-            )
-            actual = _footer_columns(conn, uri)
-            if actual != [(c.name, c.type) for c in FAMILIES[family].columns]:
-                raise CompactionError("S3 output schema differs from family contract")
-            if not _output_optional_fields(conn, uri, contract_columns):
-                raise CompactionError("S3 output fields are not physically OPTIONAL")
-            kv = conn.execute(
-                "SELECT key, value FROM parquet_kv_metadata(?)", [uri]
-            ).fetchall()
-            metadata = {key.decode(): value.decode() for key, value in kv}
-            if (
-                metadata.get("contract_id") != CONTRACT_ID
-                or metadata.get("contract_digest") != CONTRACT_DIGEST
-            ):
-                raise CompactionError("S3 output contract footer identity differs")
-        if (
-            tuple(source_counts) != tuple(out_counts or ())
-            or out_count != source_counts[0]
-        ):
-            raise CompactionError("S3 source/output row and payload aggregates differ")
-        variants = _variant_counts(conn, query, params, output_uris, contract_columns)
-        final_output, final_output_bytes = _objects_at(
-            client, db, output_prefix, limits, output=True
-        )
-        _check_output_budget(final_output, final_output_bytes, limits)
-        if final_output_bytes != out_bytes:
-            raise CompactionError("S3 output inventory changed during readback")
-        _assert_inventory(out_items, final_output)
-        limits.stage = "source_final_inventory"
-    current, _ = _objects_at(
-        client, sb, source_prefix, limits, network_source=network_family
-    )
-    _assert_inventory_snapshot(source_snapshot, current)
+        limits.stage = "complete"
     return {
         "status": "merged",
         "family": family,
@@ -993,15 +1180,21 @@ def _compact_s3_hour(
         "source_files": len(source_items),
         "source_bytes": source_bytes,
         "source_object_bytes": source_bytes,
-        "source_rows": source_counts[0],
+        "source_rows": source_rows,
         "output_files": len(out_items),
         "output_bytes": out_bytes,
         "output_stored_bytes": out_bytes,
         "output_rows": out_count,
         "contract_id": CONTRACT_ID,
         "contract_digest": CONTRACT_DIGEST,
-        "variant_counts": variants,
-        "boto_footer_bytes": limits.footer_bytes,
+        "variant_counts": [],
+        "validation_assurance": (
+            "schema, row-group counts, and source partitions checked"
+        ),
+        "payload_value_checks": "not_performed",
+        "variant_counts_assurance": "not_performed",
+        "phase_timings_seconds": phase_timings,
+        "boto_footer_bytes": 0,
         "boto_s3_operations": limits.requests,
     }
 
@@ -1024,6 +1217,7 @@ def compact_s3_hour(*args, **kwargs):
             context.setdefault("dayPK", hour.strftime("%Y%m%d"))
             context.setdefault("hourPK", hour.strftime("%H"))
             context.setdefault("stage", limits.stage)
+            context["phase_timings_seconds"] = dict(limits.phase_timings)
             if limits.copy_attempted:
                 context["manual_cleanup_required"] = True
                 context["copy_attempted"] = True
@@ -1040,7 +1234,7 @@ def compact_s3_hour(*args, **kwargs):
                 "output_validation": (
                     "S3 output readback/validation failed; inspect derived output"
                 ),
-                "source_final_inventory": "Final S3 source inventory recheck failed",
+                "complete": "S3 task completed",
             }
             wrapped = CompactionError(
                 stage_messages.get(limits.stage, "Direct S3 task failed before COPY")

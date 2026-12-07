@@ -1,3 +1,4 @@
+import threading
 from datetime import datetime, timezone
 
 import pytest
@@ -6,7 +7,6 @@ from raw_sensor_compact.config import CompactionError
 from raw_sensor_compact.s3_compaction import (
     TaskLimits,
     _auth_error,
-    _footer_budget,
     _identity,
     compact_s3_hour,
     s3_roots_separate,
@@ -20,7 +20,6 @@ def limits(**updates):
         max_files=20,
         max_input_bytes=1024 * 1024,
         max_output_bytes=2 * 1024 * 1024,
-        max_footer_bytes=64 * 1024,
         max_task_seconds=60,
         max_list_pages=20,
         max_task_requests=100,
@@ -201,14 +200,6 @@ def test_s3_network_tcp_udp_inventory_projection_copy_readback_route(
                 return {"Contents": items, "IsTruncated": False}
             return {"Contents": [], "IsTruncated": False}
 
-        def head_object(self, *, Key, **kwargs):
-            item = next(item for item in source_items if item["Key"] == Key)
-            return {
-                "ContentLength": item["Size"],
-                "ETag": item["ETag"],
-                "LastModified": item["LastModified"],
-            }
-
     class Result:
         def __init__(self, result, local_output_prefix):
             self.result = result
@@ -224,19 +215,46 @@ def test_s3_network_tcp_udp_inventory_projection_copy_readback_route(
                         f"s3://bucket/out/raw_process_conn_incr/dayPK=20260101/hourPK=00/{name}"
                     )
                 rows[0] = (rows[0][0], mapped, *rows[0][2:])
+            elif rows and isinstance(rows[0][0], str):
+                mapped = []
+                for row in rows:
+                    filename = str(row[0])
+                    if filename.startswith(str(source_root)):
+                        suffix = os.path.relpath(filename, source_root).replace(
+                            os.sep, "/"
+                        )
+                        logical = f"s3://bucket/raw/{suffix}"
+                    elif filename.startswith(str(output_dir)):
+                        suffix = os.path.relpath(filename, output_dir).replace(
+                            os.sep, "/"
+                        )
+                        logical = (
+                            "s3://bucket/out/raw_process_conn_incr/dayPK=20260101/"
+                            f"hourPK=00/{suffix}"
+                        )
+                    else:
+                        logical = filename
+                    mapped.append((logical, *row[1:]))
+                rows = mapped
             return rows
 
         def fetchone(self):
             return self.result.fetchone()
 
     class Connection:
-        def __init__(self):
-            self.connection = real_connect(":memory:")
+        def __init__(self, connection=None):
+            self.connection = connection or real_connect(":memory:")
 
         def __enter__(self):
             return self
 
         def __exit__(self, *args):
+            self.connection.close()
+
+        def cursor(self):
+            return Connection(self.connection.cursor())
+
+        def close(self):
             self.connection.close()
 
         def execute(self, sql, parameters=None):
@@ -271,8 +289,14 @@ def test_s3_network_tcp_udp_inventory_projection_copy_readback_route(
 
     monkeypatch.setattr(duckdb, "connect", lambda *args, **kwargs: Connection())
     monkeypatch.setattr(s3_compaction, "_DeadlineConnection", lambda conn, limits: conn)
-    monkeypatch.setattr(s3_compaction, "_footer_budget", lambda *args: None)
-    monkeypatch.setattr(s3_compaction, "_read_probe", lambda *args, **kwargs: False)
+    operations = []
+    real_execute = Connection.execute
+
+    def counted_execute(self, sql, parameters=None):
+        operations.append(sql)
+        return real_execute(self, sql, parameters)
+
+    monkeypatch.setattr(Connection, "execute", counted_execute)
 
     result = s3_compaction._compact_s3_hour(
         Client(),
@@ -288,10 +312,385 @@ def test_s3_network_tcp_udp_inventory_projection_copy_readback_route(
     assert result["source_files"] == 2
     assert result["source_rows"] == 2
     assert result["output_rows"] == 2
-    assert {tuple(row["values"]) for row in result["variant_counts"]} == {
-        ("TCP", "tcp"),
-        ("UDP", "udp"),
+    assert result["variant_counts"] == []
+    assert result["validation_assurance"].startswith("schema, row-group counts")
+    assert result["payload_value_checks"] == "not_performed"
+    assert result["variant_counts_assurance"] == "not_performed"
+    assert result["boto_footer_bytes"] == 0
+    assert "source_schema" in result["phase_timings_seconds"]
+    assert "output_validation" in result["phase_timings_seconds"]
+    assert (
+        sum(sql.startswith("SELECT * FROM parquet_schema(?)") for sql in operations)
+        == 3
+    )
+    assert sum("FROM parquet_metadata(?)" in sql for sql in operations) == 3
+    assert not any(
+        sql.startswith("SELECT count(*) FROM read_parquet") for sql in operations
+    )
+    assert not any("hash(" in sql for sql in operations)
+    assert not any('GROUP BY "Protocol"' in sql for sql in operations)
+    copied = (
+        real_connect(":memory:")
+        .execute(
+            "SELECT Protocol, protoPK, count(*) FROM read_parquet(?) "
+            "GROUP BY Protocol, protoPK ORDER BY Protocol",
+            [[str(path) for path in output_dir.glob("*.parquet")]],
+        )
+        .fetchall()
+    )
+    assert copied == [("TCP", "tcp", 1), ("UDP", "udp", 1)]
+    oracle = real_connect(":memory:")
+    source_uris = [str(tcp_path), str(udp_path)]
+    source_multiset = (
+        "SELECT Protocol, 'tcp'::VARCHAR AS protoPK FROM read_parquet(?) "
+        "UNION ALL SELECT Protocol, 'udp'::VARCHAR AS protoPK FROM read_parquet(?)"
+    )
+    output_uris = [str(path) for path in output_dir.glob("*.parquet")]
+    output_multiset = (
+        "SELECT Protocol, protoPK FROM read_parquet(?, union_by_name=false)"
+    )
+    assert (
+        oracle.execute(
+            f"SELECT * FROM ({source_multiset}) EXCEPT ALL ({output_multiset})",
+            [source_uris[0], source_uris[1], output_uris],
+        ).fetchall()
+        == []
+    )
+    assert (
+        oracle.execute(
+            f"SELECT * FROM ({output_multiset}) EXCEPT ALL ({source_multiset})",
+            [output_uris, source_uris[0], source_uris[1]],
+        ).fetchall()
+        == []
+    )
+
+
+def test_source_column_validation_rejects_partition_and_protocol_corruption(
+    conn, parquet, tmp_path
+):
+    from raw_sensor_compact.s3_compaction import _source_row_count_and_partition_check
+
+    wrong_day = parquet(
+        tmp_path / "wrong-day.parquet",
+        "SELECT 'wrong'::VARCHAR AS dayPK, '00'::VARCHAR AS hourPK",
+    )
+    with pytest.raises(CompactionError, match="partition or protocol"):
+        _source_row_count_and_partition_check(
+            conn,
+            "raw_process",
+            {(None, (("dayPK", "VARCHAR"), ("hourPK", "VARCHAR"))): [str(wrong_day)]},
+            day="20260101",
+            hour="00",
+            network_family=False,
+        )
+
+    wrong_protocol = parquet(
+        tmp_path / "wrong-protocol.parquet",
+        "SELECT 'UDP'::VARCHAR AS Protocol",
+    )
+    with pytest.raises(CompactionError, match="partition or protocol"):
+        _source_row_count_and_partition_check(
+            conn,
+            "raw_process_conn_incr",
+            {("tcp", (("Protocol", "VARCHAR"),)): [str(wrong_protocol)]},
+            day="20260101",
+            hour="00",
+            network_family=True,
+        )
+
+
+def test_source_footer_rejects_nested_schema_nodes(conn, parquet, tmp_path):
+    from raw_sensor_compact.s3_compaction import _s3_footer_columns
+
+    path = parquet(
+        tmp_path / "nested.parquet",
+        "SELECT {'nested': 1} AS Payload",
+    )
+    with pytest.raises(CompactionError, match="footer field listing"):
+        _s3_footer_columns(conn, [str(path)], concurrency=1)
+
+
+def test_pyarrow_source_footer_accepts_generic_root_unannotated_signed_and_uint32(
+    conn, tmp_path
+):
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    from raw_sensor_compact.s3_compaction import _s3_footer_columns
+
+    path = tmp_path / "producer-style.parquet"
+    table = pa.table(
+        {
+            "signed32": pa.array([1, None], type=pa.int32()),
+            "signed64": pa.array([2, None], type=pa.int64()),
+            "unsigned32": pa.array([3, None], type=pa.uint32()),
+        }
+    )
+    pq.write_table(table, path, store_schema=False)
+
+    footer = conn.execute("SELECT * FROM parquet_schema(?)", [str(path)]).fetchall()
+    assert footer[0][1] == "schema"
+    assert footer[1][6] is None and footer[1][2] == "INT32"
+    assert footer[2][6] is None and footer[2][2] == "INT64"
+    assert footer[3][6] == "UINT_32" and footer[3][2] == "INT32"
+    assert _s3_footer_columns(conn, [str(path)], concurrency=1)[str(path)] == [
+        ("signed32", "INTEGER"),
+        ("signed64", "BIGINT"),
+        ("unsigned32", "UINTEGER"),
+    ]
+
+
+def test_pyarrow_millisecond_timestamp_footer_remains_rejected(conn, tmp_path):
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    from raw_sensor_compact.s3_compaction import _s3_footer_columns
+
+    path = tmp_path / "millisecond-timestamp.parquet"
+    pq.write_table(
+        pa.table({"event_time": pa.array([0], type=pa.timestamp("ms"))}),
+        path,
+        store_schema=False,
+    )
+    with pytest.raises(CompactionError, match="converted type annotation"):
+        _s3_footer_columns(conn, [str(path)], concurrency=1)
+
+
+def test_partition_validation_accepts_mixed_physical_and_virtual_columns(
+    conn, parquet, tmp_path
+):
+    from raw_sensor_compact.s3_compaction import _source_row_count_and_partition_check
+
+    physical = parquet(
+        tmp_path / "physical.parquet",
+        "SELECT '20260101'::VARCHAR dayPK, '00'::VARCHAR hourPK",
+    )
+    virtual = parquet(tmp_path / "virtual.parquet", "SELECT 7::INTEGER PID")
+    rows = _source_row_count_and_partition_check(
+        conn,
+        "raw_process",
+        {
+            (None, (("dayPK", "VARCHAR"), ("hourPK", "VARCHAR"))): [str(physical)],
+            (None, (("PID", "INTEGER"),)): [str(virtual)],
+        },
+        day="20260101",
+        hour="00",
+        network_family=False,
+    )
+    assert rows == 2
+
+
+def test_network_partition_validation_accepts_mixed_physical_virtual_protocol(
+    conn, parquet, tmp_path
+):
+    from raw_sensor_compact.s3_compaction import _source_row_count_and_partition_check
+
+    physical = parquet(
+        tmp_path / "tcp" / "same.parquet",
+        "SELECT '20260101'::VARCHAR dayPK, '00'::VARCHAR hourPK, "
+        "'tcp'::VARCHAR protoPK, 'TCP'::VARCHAR Protocol",
+    )
+    virtual = parquet(
+        tmp_path / "udp" / "same.parquet", "SELECT 'UDP'::VARCHAR Protocol"
+    )
+    rows = _source_row_count_and_partition_check(
+        conn,
+        "raw_process_conn_incr",
+        {
+            (
+                "tcp",
+                (
+                    ("dayPK", "VARCHAR"),
+                    ("hourPK", "VARCHAR"),
+                    ("protoPK", "VARCHAR"),
+                    ("Protocol", "VARCHAR"),
+                ),
+            ): [str(physical)],
+            ("udp", (("Protocol", "VARCHAR"),)): [str(virtual)],
+        },
+        day="20260101",
+        hour="00",
+        network_family=True,
+    )
+    assert rows == 2
+
+
+def test_real_duckdb_metadata_lanes_keep_duplicate_basenames_distinct(
+    conn, parquet, tmp_path
+):
+    from raw_sensor_compact.s3_compaction import (
+        _match_file_metadata,
+        _metadata_lanes,
+        _s3_footer_columns,
+    )
+
+    first = parquet(tmp_path / "tcp" / "same.parquet", "SELECT 1::INTEGER AS PID")
+    second = parquet(tmp_path / "udp" / "same.parquet", "SELECT 'x'::VARCHAR AS PID")
+    paths = [str(first), str(second)]
+    columns = _s3_footer_columns(conn, paths, concurrency=2)
+    assert columns[paths[0]] == [("PID", "INTEGER")]
+    assert columns[paths[1]] == [("PID", "VARCHAR")]
+
+    by_file = {"/unrelated/tcp/same.parquet": [("wrong",)]}
+    assert _match_file_metadata(by_file, paths, 0) == []
+
+    observed = _metadata_lanes(
+        conn,
+        paths,
+        2,
+        lambda cursor, chunk: cursor.execute(
+            "SELECT DISTINCT file_name FROM parquet_schema(?)", [chunk]
+        ).fetchall(),
+    )
+    assert {row[0] for row in observed} == set(paths)
+
+
+def test_output_footer_missing_file_identity_is_rejected(monkeypatch):
+    from raw_sensor_compact import s3_compaction
+
+    def missing_metadata(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(s3_compaction, "_metadata_lanes", missing_metadata)
+    with pytest.raises(CompactionError, match="footer") as captured:
+        s3_compaction._output_footer_checks(
+            object(), ["s3://bucket/output/part.parquet"], "raw_process"
+        )
+    assert not isinstance(captured.value.__cause__, AttributeError)
+
+
+def test_output_footer_contract_metadata_must_exist_for_every_exact_uri(monkeypatch):
+    from raw_sensor_compact import s3_compaction
+
+    uri = "s3://bucket/output/one.parquet"
+    missing_uri = "s3://bucket/output/two.parquet"
+    columns = s3_compaction.FAMILIES["raw_process"].columns
+    physical = {
+        "VARCHAR": ("BYTE_ARRAY", "UTF8"),
+        "INTEGER": ("INT32", "INT_32"),
+        "BIGINT": ("INT64", "INT_64"),
+        "BOOLEAN": ("BOOLEAN", None),
+        "UINTEGER": ("INT32", "UINT_32"),
+        "FLOAT": ("FLOAT", None),
+        "TIMESTAMP": ("INT64", "TIMESTAMP_MICROS"),
+        "TIMESTAMPTZ": ("INT64", "TIMESTAMP_MICROS"),
     }
+    schema = []
+    for file_uri in (uri, missing_uri):
+        schema.append((file_uri, "duckdb_schema", None, None, "REQUIRED", len(columns)))
+        for index, column in enumerate(columns, start=1):
+            phys, converted = physical[column.type]
+            schema.append(
+                (
+                    file_uri,
+                    column.name,
+                    phys,
+                    None,
+                    "OPTIONAL",
+                    None,
+                    converted,
+                    None,
+                    None,
+                    None,
+                    "",
+                    column.type,
+                    index,
+                )
+            )
+
+    calls = 0
+
+    def metadata_lanes(_conn, _uris, _concurrency, query):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return schema
+        if calls == 2:
+            return [(uri, b"contract_id", b"wrong")]
+        return []
+
+    monkeypatch.setattr(s3_compaction, "_metadata_lanes", metadata_lanes)
+    with pytest.raises(CompactionError, match="contract footer identity"):
+        s3_compaction._output_footer_checks(object(), [uri, missing_uri], "raw_process")
+
+
+def test_metadata_lanes_are_bounded_and_use_distinct_cursors(monkeypatch):
+    from raw_sensor_compact import s3_compaction
+
+    created = []
+    submitted_limits = []
+    real_executor = s3_compaction.ThreadPoolExecutor
+
+    class Cursor:
+        def __init__(self, identity):
+            self.identity = identity
+
+    class Connection:
+        def cursor(self):
+            cursor = Cursor(len(created))
+            created.append(cursor)
+            return cursor
+
+    class Executor:
+        def __init__(self, *, max_workers, **kwargs):
+            submitted_limits.append(max_workers)
+            self.executor = real_executor(max_workers=max_workers, **kwargs)
+
+        def __enter__(self):
+            self.executor.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.executor.__exit__(*args)
+
+        def submit(self, *args):
+            return self.executor.submit(*args)
+
+    monkeypatch.setattr(s3_compaction, "ThreadPoolExecutor", Executor)
+    results = s3_compaction._metadata_lanes(
+        Connection(),
+        [f"s3://bucket/f{i}.parquet" for i in range(11)],
+        3,
+        lambda cursor, chunk: [(cursor.identity, len(chunk))],
+    )
+    assert submitted_limits == [3]
+    assert len(created) == 3
+    assert sum(count for _, count in results) == 11
+
+
+def test_metadata_lane_failure_interrupts_active_peer():
+    from raw_sensor_compact import s3_compaction
+
+    started = threading.Event()
+    interrupted = threading.Event()
+
+    class Cursor:
+        def close(self):
+            pass
+
+        def interrupt(self):
+            interrupted.set()
+
+    class Connection:
+        def cursor(self):
+            return Cursor()
+
+    def run(cursor, chunk):
+        if chunk == ["first"]:
+            started.set()
+            assert interrupted.wait(1)
+            raise RuntimeError("interrupted")
+        assert started.wait(1)
+        raise RuntimeError("lane failure")
+
+    with pytest.raises(RuntimeError, match="lane failure"):
+        s3_compaction._metadata_lanes(Connection(), ["first", "second"], 2, run)
+    assert interrupted.is_set()
+
+
+def test_parquet_row_count_uses_row_group_metadata_only(conn, parquet, tmp_path):
+    from raw_sensor_compact.s3_compaction import _parquet_row_count
+
+    path = parquet(tmp_path / "rows.parquet", "SELECT i FROM range(7) t(i)")
+    assert _parquet_row_count(conn, [str(path)]) == 7
 
 
 def test_authentication_fallback_covers_secret_setup_once(monkeypatch):
@@ -340,81 +739,6 @@ def test_authentication_fallback_covers_secret_setup_once(monkeypatch):
     assert "secret" not in str(captured.value)
 
 
-def test_probe_reuses_resolved_secret_after_initial_fallback(monkeypatch):
-    from raw_sensor_compact import s3_compaction
-
-    probe_calls = []
-
-    def probe(conn, session, uri, *, profile, region, resolved):
-        probe_calls.append(uri)
-        return resolved
-
-    monkeypatch.setattr(s3_compaction, "_read_probe", probe)
-    assert s3_compaction._read_probe(
-        object(), None, "s3://bucket/a", profile=None, region=None, resolved=True
-    )
-    assert len(probe_calls) == 1
-
-    def denied(*args, **kwargs):
-        raise CompactionError("S3 access denied by configured credentials")
-
-    monkeypatch.setattr(s3_compaction, "_read_probe", denied)
-    with pytest.raises(CompactionError, match="denied"):
-        s3_compaction._read_probe(
-            object(), None, "s3://bucket/a", profile=None, region=None, resolved=True
-        )
-
-
-def test_probe_falls_back_once_when_chain_secret_setup_fails(monkeypatch):
-    from raw_sensor_compact import s3_compaction
-
-    class Connection:
-        def __init__(self):
-            self.resolved = False
-
-        def execute(self, sql, parameters=None):
-            if sql.startswith("CREATE OR REPLACE SECRET"):
-                if "PROVIDER credential_chain" in sql:
-                    raise RuntimeError("credential_chain failed")
-                self.resolved = True
-                return self
-            if "read_parquet" in sql:
-                if not self.resolved:
-                    raise RuntimeError("credential_chain unable to get credentials")
-                return self
-            return self
-
-        def fetchall(self):
-            return []
-
-    class Session:
-        def get_credentials(self):
-            class Credentials:
-                def get_frozen_credentials(self):
-                    class Frozen:
-                        access_key = "key"
-                        secret_key = "secret"
-                        token = "token"
-
-                    return Frozen()
-
-            return Credentials()
-
-    conn = Connection()
-    resolved = s3_compaction._configure_secret(
-        conn, Session(), profile=None, region=None
-    )
-    assert resolved
-    assert s3_compaction._read_probe(
-        conn,
-        Session(),
-        "s3://bucket/source.parquet",
-        profile=None,
-        region=None,
-        resolved=resolved,
-    )
-
-
 def test_empty_validation_aggregates_are_zero_and_preserve_null_semantics(conn):
     from raw_sensor_compact.local_compaction import _validation_sql
 
@@ -453,40 +777,6 @@ def test_mixed_empty_and_populated_parquet_shards_aggregate_without_nulls(
     assert all(value is not None for value in counts)
 
 
-def test_source_head_requires_conditional_identity_match():
-    from raw_sensor_compact.s3_compaction import _check_source_head
-
-    item = {
-        "Key": "raw/a.parquet",
-        "Size": 10,
-        "ETag": '"same"',
-        "LastModified": HOUR,
-    }
-
-    class Client:
-        def head_object(self, **kwargs):
-            assert kwargs["IfMatch"] == item["ETag"]
-            return {
-                "ContentLength": 10,
-                "ETag": item["ETag"],
-                "LastModified": item["LastModified"],
-            }
-
-    _check_source_head(Client(), "bucket", item, limits())
-
-    class ChangedClient:
-        def head_object(self, **kwargs):
-            assert kwargs["IfMatch"] == item["ETag"]
-            return {
-                "ContentLength": 10,
-                "ETag": item["ETag"],
-                "LastModified": datetime(2026, 1, 2, tzinfo=timezone.utc),
-            }
-
-    with pytest.raises(CompactionError, match="changed"):
-        _check_source_head(ChangedClient(), "bucket", item, limits())
-
-
 def test_post_copy_failure_marks_manual_inspection(monkeypatch):
     from raw_sensor_compact import s3_compaction
 
@@ -515,6 +805,7 @@ def test_post_copy_failure_marks_manual_inspection(monkeypatch):
         "dayPK": "20260101",
         "hourPK": "00",
         "stage": "inventory",
+        "phase_timings_seconds": {},
     }
 
 
@@ -623,6 +914,10 @@ def test_empty_source_does_not_connect_or_write():
         1024,
     )
     assert result["status"] == "empty"
+    assert result["source_rows"] == result["output_rows"] == 0
+    assert result["source_files"] == result["output_files"] == 0
+    assert result["contract_id"]
+    assert "inventory" in result["phase_timings_seconds"]
 
 
 def test_s3_hour_rejects_invalid_task_bounds():
@@ -641,30 +936,6 @@ def test_s3_hour_rejects_invalid_task_bounds():
             limits(),
             0,
         )
-
-
-def test_footer_budget_rejects_before_requesting_oversized_footer():
-    class Body:
-        def read(self, amount):
-            assert amount == 8
-            return (1000).to_bytes(4, "little") + b"PAR1"
-
-    class Client:
-        def get_object(self, **kwargs):
-            assert kwargs["IfMatch"] == '"etag"'
-            assert kwargs["Range"] == "bytes=10000-10007"
-            return {"Body": Body(), "ContentLength": 8}
-
-    item = {"Key": "large.parquet", "Size": 10008, "ETag": '"etag"'}
-    with pytest.raises(CompactionError, match="footer byte budget"):
-        _footer_budget(Client(), "bucket", item, limits(max_footer_bytes=100))
-
-    class EmptyClient:
-        def list_objects_v2(self, **kwargs):
-            return {"Contents": []}
-
-    with pytest.raises(CompactionError, match="positive integers"):
-        limits(max_task_requests=0)
 
 
 def test_list_inventory_rejects_missing_identity_and_enforces_input_bounds():
@@ -766,6 +1037,10 @@ def test_cli_routes_s3_without_sts_preflight(monkeypatch, tmp_path):
             "family": args[4],
             "dayPK": args[5].strftime("%Y%m%d"),
             "hourPK": args[5].strftime("%H"),
+            "validation_assurance": "empty_source; no payload validation required",
+            "payload_value_checks": "not_performed",
+            "variant_counts_assurance": "not_performed; empty source",
+            "phase_timings_seconds": {"inventory": 0.0},
         }
 
     monkeypatch.setattr(cli, "compact_s3_hour", fake_compact)
@@ -795,6 +1070,10 @@ def test_cli_routes_s3_without_sts_preflight(monkeypatch, tmp_path):
     assert record["status"] == "empty"
     assert record["family"] == "raw_process"
     assert record["stage"] == "complete"
+    assert record["validation_assurance"].startswith("empty_source")
+    assert record["variant_counts_assurance"].startswith("not_performed")
+    assert "phase_timings_seconds" in record
+    assert "--max-footer-bytes" not in cli.parser().format_help()
 
 
 def test_task_deadline_cannot_wrap_duckdb_copy_in_same_thread():

@@ -43,8 +43,10 @@ manual inspection/removal of only that exact derived hour before retry.
 
 The `--max-task-requests` and `--max-list-pages` counters bound **boto3 SDK** calls
 only; DuckDB `httpfs` HEAD/GET/PUT/multipart requests, retries, and their traffic
-are not intercepted or counted. `--max-footer-bytes` bounds bytes read by the
-boto3 ranged footer GETs, not total input traffic. `source_object_bytes` is the
+are not intercepted or counted. Schemas are inspected through DuckDB `httpfs`, not
+separate boto3 ranged footer GETs. `boto_footer_bytes` remains zero
+to represent no SDK footer reads; it does not report DuckDB metadata traffic.
+`source_object_bytes` is the
 inventory sum, not bytes transferred. The source file/object and inventory byte
 caps apply before COPY. Output file/object/byte caps are acceptance checks after
 COPY and cannot prevent an oversized direct write or bound upload traffic; a
@@ -71,15 +73,30 @@ are projected as typed NULLs. `dayPK`, `hourPK`, and network `protoPK` are physi
 VARCHAR columns, not inferred Hive fields. Output Parquet stores the fixed contract
 identifier and digest in its footer; all payload fields must be physically OPTIONAL.
 
-The local writer checks source inventory stability while planning/writing, schema
-and contract metadata, row and non-NULL counts, and per-payload-column streaming
-   `CAST`+`hash` aggregates. Every output shard is checked for the fixed schema,
-footer identity, and physically OPTIONAL fields. Source and output structured
-ActivityType/Protocol/protoPK variant counts must match. Hash aggregates are a
-measured payload read/decode check, not an exact multiset or collision-free value
-proof. The test suite uses a bounded
-  `EXCEPT ALL` oracle for synthetic fixtures only; production does not sort or
-materialize rows for exact comparison.
+The S3 writer checks complete source inventory identity before COPY, fixed source
+schema/type and physical timestamp annotations, path/protocol consistency, source/output
+Parquet row-group counts, output schema/footer contract identity, and physically
+OPTIONAL output fields. Schema and footer inspection uses bounded independent-cursor
+metadata lanes (at most `--metadata-concurrency`, default 8) over URI chunks; this is
+explicit application-level concurrency, not an assumption that DuckDB parallelizes one
+metadata-table-function call. The lane count has a hard cap of 32. The shared DuckDB
+HTTP pool is bounded separately, with `async_threads` set from `--threads` (minimum 16,
+maximum 32) and the memory-aware
+`read_ahead_depth` default left unchanged. The compactor does not issue boto3 footer
+GETs or per-source HEAD/auth-probe calls.
+Production S3 validation intentionally omits payload-value/hash, non-NULL, and
+ActivityType/Protocol variant scans, so a same-row-count value corruption is not
+ruled out by the compactor. `validation_assurance` in each report states this reduced
+assurance, and `payload_value_checks`/`variant_counts_assurance` explicitly say
+`not_performed`. Exact value/multiset checks belong in regression/qualification tests.
+Source inventory is rechecked immediately before COPY; destination inventory is
+checked against DuckDB's returned files after COPY. The operational harness performs
+its own source identity check before committing its receipt. A no-source result includes
+zero file/byte/row counts and an inventory timing; a skipped existing destination is
+still never overwritten.
+The local writer retains its existing stronger count/hash/variant checks. The test
+suite uses a bounded `EXCEPT ALL` oracle for synthetic fixtures only; production
+does not sort or materialize rows for exact comparison.
 
 ## Tests and limits
 

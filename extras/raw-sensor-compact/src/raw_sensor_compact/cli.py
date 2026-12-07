@@ -57,12 +57,6 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--max-input-bytes", type=int)
     result.add_argument("--max-output-bytes", type=int)
     result.add_argument(
-        "--max-footer-bytes",
-        type=int,
-        default=None,
-        help="cap on bytes returned by boto3 ranged footer GETs (not DuckDB traffic)",
-    )
-    result.add_argument(
         "--max-list-pages",
         type=int,
         default=None,
@@ -83,7 +77,18 @@ def parser() -> argparse.ArgumentParser:
             "request immediately"
         ),
     )
-    result.add_argument("--threads", type=int, default=2)
+    result.add_argument(
+        "--threads",
+        type=int,
+        default=None,
+        help="bounded DuckDB worker count; also controls S3 HTTP async capacity",
+    )
+    result.add_argument(
+        "--metadata-concurrency",
+        type=int,
+        default=8,
+        help="maximum independent DuckDB metadata cursors per S3 task (hard cap 32)",
+    )
     result.add_argument("--memory-limit")
     result.add_argument("--temp-directory")
     result.add_argument("--temp-limit")
@@ -100,6 +105,8 @@ def main(argv: list[str] | None = None) -> int:
         s3_mode = args.source_root.startswith(
             "s3://"
         ) or args.destination_root.startswith("s3://")
+        if args.threads is None:
+            args.threads = 4 if s3_mode else 2
         if s3_mode:
             if not args.source_root.startswith(
                 "s3://"
@@ -138,7 +145,7 @@ def main(argv: list[str] | None = None) -> int:
             raise CompactionError(
                 "Local source root does not exist or is not a directory"
             )
-        positive = (args.threads, args.target_size_bytes)
+        positive = (args.threads, args.target_size_bytes, args.metadata_concurrency)
         if any(type(value) is not int or value <= 0 for value in positive):
             raise CompactionError("Threads and target size must be positive")
         if s3_mode and (not args.report_jsonl or not args.worker_id):
@@ -173,7 +180,6 @@ def main(argv: list[str] | None = None) -> int:
                 ("max_output_files", 256),
                 ("max_input_bytes", 268435456),
                 ("max_output_bytes", 536870912),
-                ("max_footer_bytes", 16777216),
                 ("max_list_pages", 32),
                 ("max_task_requests", 4096),
                 ("max_task_seconds", 900),
@@ -193,7 +199,6 @@ def main(argv: list[str] | None = None) -> int:
                 args.max_output_files,
                 args.max_input_bytes,
                 args.max_output_bytes,
-                args.max_footer_bytes,
                 args.max_list_pages,
                 args.max_task_requests,
                 args.max_task_seconds,
@@ -208,7 +213,6 @@ def main(argv: list[str] | None = None) -> int:
                     "max_output_files",
                     "max_input_bytes",
                     "max_output_bytes",
-                    "max_footer_bytes",
                     "max_list_pages",
                     "max_task_requests",
                     "max_task_seconds",
@@ -233,7 +237,6 @@ def main(argv: list[str] | None = None) -> int:
                             max_files=args.max_source_files,
                             max_input_bytes=args.max_input_bytes,
                             max_output_bytes=args.max_output_bytes,
-                            max_footer_bytes=args.max_footer_bytes,
                             max_task_seconds=args.max_task_seconds,
                             max_list_pages=args.max_list_pages,
                             max_task_requests=args.max_task_requests,
@@ -251,6 +254,7 @@ def main(argv: list[str] | None = None) -> int:
                                 limits,
                                 args.target_size_bytes,
                                 threads=args.threads,
+                                metadata_concurrency=args.metadata_concurrency,
                                 memory_limit=args.memory_limit,
                                 temp_directory=args.temp_directory,
                                 temp_limit=args.temp_limit,
