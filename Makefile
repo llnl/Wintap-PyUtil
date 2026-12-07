@@ -3,7 +3,8 @@ analytics=./wintappy/analytics
 
 UV_RUN=uv run
 DBT_DIR=wintap_dbt
-DBT=$(UV_RUN) --project . dbt --project-dir $(DBT_DIR) --profiles-dir $(DBT_DIR)
+DBT=$(UV_RUN) --project . dbt
+DBT_PROJECT_ARGS=--project-dir $(DBT_DIR) --profiles-dir $(DBT_DIR)
 
 WINTAP_DBT_DATASET ?= $(WINTAP_DATA_ROOT)
 WINTAP_DBT_RAW_SENSOR_DATASET ?= $(WINTAP_DBT_DATASET)
@@ -88,19 +89,28 @@ print-dbt-config: dbt-check-config
 	@echo "WINTAP_DBT_END_HOUR=$$WINTAP_DBT_END_HOUR"
 
 dbt-check-source: dbt-check-config
-	$(DBT) run-operation validate_raw_sensor_source
+	$(DBT) run-operation $(DBT_PROJECT_ARGS) validate_raw_sensor_source
 
 dbt-debug: dbt-check-config
-	$(DBT) debug
+	$(DBT) debug $(DBT_PROJECT_ARGS)
 
 dbt-build: dbt-check-config
-	$(DBT) build
+	$(DBT) build $(DBT_PROJECT_ARGS)
+
+# Input mode is independent of DBT's profile target (which remains `dev`).
+dbt-build-compacted: override WINTAP_DBT_INPUT_MODE = compacted
+dbt-build-compacted: dbt-check-config
+	WINTAP_DBT_INPUT_MODE=compacted $(DBT) build $(DBT_PROJECT_ARGS)
+
+dbt-test-compacted: override WINTAP_DBT_INPUT_MODE = compacted
+dbt-test-compacted: dbt-check-config
+	WINTAP_DBT_INPUT_MODE=compacted $(DBT) test $(DBT_PROJECT_ARGS)
 
 dbt-test: dbt-check-config
-	$(DBT) test
+	$(DBT) test $(DBT_PROJECT_ARGS)
 
 dbt-docs: dbt-check-config
-	$(DBT) docs generate
+	$(DBT) docs generate $(DBT_PROJECT_ARGS)
 
 qa-pid-hash: dbt-check-config
 	duckdb -cmd ".maxwidth 240" "$$WINTAP_DBT_DATABASE" < $(DBT_DIR)/qa/pid_hash_orphan_checks.sql
@@ -111,4 +121,4 @@ qa-dashboard: dbt-check-output
 qa-pidstat: dbt-check-output
 	$(UV_RUN) --project . marimo run ../Lintap/teletap/grokdata_marimo.py
 
-.PHONY: fmt fmt-check lint test ci venv rebuild-venv build clean source-install setup requirements cleanpynb dbt-check-output dbt-check-config dbt-check-source print-dbt-config dbt-debug dbt-build dbt-test dbt-docs qa-pid-hash qa-dashboard qa-pidstat
+.PHONY: fmt fmt-check lint test ci venv rebuild-venv build clean source-install setup requirements cleanpynb dbt-check-output dbt-check-config dbt-check-source print-dbt-config dbt-debug dbt-build dbt-build-compacted dbt-test-compacted dbt-test dbt-docs qa-pid-hash qa-dashboard qa-pidstat

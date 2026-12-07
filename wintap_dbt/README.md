@@ -50,12 +50,31 @@ scan raw input or search outside the selected window for a replacement schema.
 
 ```sh
 export WINTAP_DATA_ROOT=/path/to/run-root
-export WINTAP_DBT_INPUT_MODE=raw       # or compacted
+export WINTAP_DBT_INPUT_MODE=raw       # for the generic DBT targets; or compacted
 make dbt-check-config
 make dbt-check-source
 make dbt-build
 make dbt-test
 ```
+
+For a compacted-only run, use the dedicated Make entry point. It selects
+`WINTAP_DBT_INPUT_MODE=compacted` itself (so an inherited `raw` value cannot
+change the source), then runs the same configuration gate and complete DBT build:
+
+```sh
+export WINTAP_DATA_ROOT=/path/to/run-root
+export WINTAP_DBT_COMPACTED_WINDOW_VALIDATED=true
+make dbt-build-compacted
+# Optional after the build:
+make dbt-test-compacted
+```
+
+`dbt-build-compacted` is a Make target, not a DBT profile target: the DBT profile
+target remains `dev` and still selects the DuckDB output configuration. The
+compacted input root/window are independently configured with
+`WINTAP_DBT_COMPACTED_ROOT`, `WINTAP_DBT_START_DAY`/`END_DAY`, and optional hour
+bounds. Set the completeness assertion only after validating the entire selected
+window; this target does not infer hour completion from directory presence.
 
 In raw mode, `dbt-check-source` checks selected-root readability/listing and one
 sample footer when present. In compacted mode, it validates every selected-window

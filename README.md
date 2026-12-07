@@ -9,7 +9,7 @@ DBT is now the primary post-processing path. The canonical input is a `raw_senso
 ```text
 <dataset>/raw_sensor/<event_type>/dayPK=YYYYMMDD/hourPK=HH/*.parquet
 <dataset>/raw_sensor/raw_process_conn_incr/dayPK=YYYYMMDD/hourPK=HH/protoPK=tcp|udp/*.parquet
-<dataset>/compacted/<event_type>/dayPK=YYYYMMDD/hourPK=HH[/protoPK=...]/<merged>.parquet
+<dataset>/compacted/<event_type>/dayPK=YYYYMMDD/hourPK=HH/<merged>.parquet
 ```
 
 Each DBT invocation explicitly selects either `raw` or `compacted` input; it never
@@ -20,7 +20,8 @@ validate completeness of the selected day/hour window and set
 assertion, not automatic proof that upstream compaction is complete.
 `WINTAP_DBT_COMPACTED_ROOT` optionally overrides the compacted event root. Raw
 inputs are retained; no compaction-triggered source deletion is performed.
-See [the DBT guide](wintap_dbt/README.md#compaction-migration-contract).
+Use `make dbt-build-compacted` to force the compacted-only input mode; see
+[the DBT guide](wintap_dbt/README.md#configuration-and-commands).
 
 The [hourly compactor](extras/raw-sensor-compact/README.md) lives in
 `extras/raw-sensor-compact/` as a standalone UV project, with its own lockfile

@@ -94,6 +94,18 @@ checked against DuckDB's returned files after COPY. The operational harness perf
 its own source identity check before committing its receipt. A no-source result includes
 zero file/byte/row counts and an inventory timing; a skipped existing destination is
 still never overwritten.
+When COPY raises, the failure report retains the engine exception class and a bounded,
+sanitized reason. URI/path, Parquet filename, credential-like assignments (including
+quoted values and bearer/basic authorization), IPv4/IPv6 addresses, and long opaque
+tokens are redacted; this diagnostic does not classify the cause as
+transient or establish whether a partial object was written. Existing manual-inspection
+requirements remain in force.
+For a failed hour, do not treat already-written families as a complete hour or
+overwrite their shards. Inspect the output, archive/clear the exact partial-hour
+objects under explicit operator authorization, then rebuild from retained raw input.
+Keep completion receipts and frozen inventory evidence outside the canonical data
+roots. Raw retention is the current policy; temporary qualification data and recovery
+archives may be cleaned independently after verification.
 The local writer retains its existing stronger count/hash/variant checks. The test
 suite uses a bounded `EXCEPT ALL` oracle for synthetic fixtures only; production
 does not sort or materialize rows for exact comparison.

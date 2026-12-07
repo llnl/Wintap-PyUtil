@@ -809,6 +809,75 @@ def test_post_copy_failure_marks_manual_inspection(monkeypatch):
     }
 
 
+def test_copy_failure_preserves_useful_sanitized_engine_diagnostic(
+    monkeypatch, tmp_path
+):
+    from raw_sensor_compact import s3_compaction
+
+    task_limits = limits()
+    engine_failure = RuntimeError(
+        "HTTP write failure for s3://private-bucket/private-name.parquet "
+        "hostname=private-host bucket=private-bucket-name "
+        'authorization="Bearer private multiword authorization secret" '
+        "password='two words private password' "
+        "peer=2001:db8:85a3::8a2e:370:7334 "
+        "opaque=QWxhZGRpbjpvcGVuIHNlc2FtZV9zZWNyZXRfdmFsdWVfMDEyMzQ1Njc4OTA= "
+        "HTTP status 503 "
+        "access_key=AKIA1234567890ABCDEF "
+        "secret_key=super-secret session_token=private-token "
+        "failed to flush multipart payload"
+    )
+
+    def fail_copy(*args, **kwargs):
+        task_limits.copy_attempted = True
+        task_limits.stage = "copy"
+        raise s3_compaction._copy_failure(
+            engine_failure, family="raw_eventlogevent", hour=HOUR
+        )
+
+    monkeypatch.setattr(s3_compaction, "_compact_s3_hour", fail_copy)
+    with pytest.raises(CompactionError, match="partial output") as captured:
+        compact_s3_hour(
+            object(),
+            None,
+            "s3://bucket/raw",
+            "s3://bucket/out",
+            "raw_eventlogevent",
+            HOUR,
+            task_limits,
+            1024,
+        )
+    context = captured.value.rc03_context
+    assert context["engine_error_type"] == "RuntimeError"
+    assert "flush multipart payload" in context["engine_error_reason"]
+    assert "HTTP write failure" in context["engine_error_reason"]
+    assert "HTTP status 503" in context["engine_error_reason"]
+    serialized = str(context)
+    for secret in (
+        "private-bucket",
+        "private-name.parquet",
+        "AKIA1234567890ABCDEF",
+        "super-secret",
+        "private-token",
+        "private-host",
+        "private-bucket-name",
+        "private multiword authorization secret",
+        "two words private password",
+        "2001:db8:85a3::8a2e:370:7334",
+        "QWxhZGRpbjpvcGVuIHNlc2FtZV9zZWNyZXRfdmFsdWVfMDEyMzQ1Njc4OTA=",
+    ):
+        assert secret not in serialized
+
+    import json
+
+    report = tmp_path / "copy-failure.jsonl"
+    s3_compaction.append_jsonl(str(report), context)
+    persisted = json.loads(report.read_text())
+    assert persisted["engine_error_type"] == "RuntimeError"
+    assert "flush multipart payload" in persisted["engine_error_reason"]
+    assert "private-name" not in report.read_text()
+
+
 def test_post_copy_inventory_error_is_not_hidden(monkeypatch):
     from raw_sensor_compact import s3_compaction
 
@@ -850,6 +919,8 @@ def test_report_writer_keeps_only_sanitized_fields(tmp_path):
             "error_type": "S3PermissionDenied",
             "access_key": "never-write-this",
             "message": "private details",
+            "engine_error_type": "RuntimeError",
+            "engine_error_reason": "failed at [PATH] with secret [CREDENTIAL]",
         },
     )
     record = json.loads(report.read_text())
@@ -857,6 +928,8 @@ def test_report_writer_keeps_only_sanitized_fields(tmp_path):
         "status": "task_failed",
         "worker_id": "worker-a",
         "error_type": "S3PermissionDenied",
+        "engine_error_type": "RuntimeError",
+        "engine_error_reason": "failed at [PATH] with secret [CREDENTIAL]",
     }
 
 

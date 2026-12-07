@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import threading
@@ -184,6 +185,69 @@ def _sdk_failure(exc, operation):
             f"S3 {operation} rejected the request or endpoint API parameters"
         )
     return CompactionError(f"S3 {operation} failed; check endpoint and retry")
+
+
+def _sanitized_engine_diagnostic(exc):
+    """Keep useful engine text while removing credentials, paths, and file names."""
+    raw = str(exc)
+    scrubbed = re.sub(
+        r"(?i)\b(?:x-amz-(?:credential|signature|security-token)|"
+        r"(?:aws[_-])?(?:access[_ -]?key(?:[_ -]?id)?|secret[_ -]?key|"
+        r"session[_ -]?token|security[_ -]?token|password|passwd|authorization|"
+        r"credential(?:s)?|api[_ -]?key|token|hostname|host|bucket|object[_ -]?key))"
+        r"\b\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|(?:Bearer|Basic)\s+\S+|[^\s,;]+)",
+        "[CREDENTIAL]",
+        raw,
+    )
+    scrubbed = re.sub(
+        r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]+",
+        "[CREDENTIAL]",
+        scrubbed,
+    )
+    scrubbed = re.sub(r"(?i)\b(?:AKIA|ASIA)[A-Z0-9]{12,}\b", "[CREDENTIAL]", scrubbed)
+    scrubbed = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"]+", "[URI]", scrubbed)
+    scrubbed = re.sub(r"(?i)(?:[A-Z]:\\|/)[^\s'\",;)]*", "[PATH]", scrubbed)
+    scrubbed = re.sub(r"[^\s'\"]+\.parquet\b", "[PARQUET_FILE]", scrubbed)
+    scrubbed = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "[ADDRESS]", scrubbed)
+    scrubbed = re.sub(
+        r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![0-9A-Fa-f:])",
+        lambda match: _redact_ipv6(match.group()),
+        scrubbed,
+    )
+    scrubbed = re.sub(r"\b[0-9a-fA-F]{32,}\b", "[VALUE]", scrubbed)
+    scrubbed = re.sub(
+        r"(?<![A-Za-z0-9])[A-Za-z0-9+/_=-]{40,}(?![A-Za-z0-9])", "[VALUE]", scrubbed
+    )
+    scrubbed = re.sub(r"['\"][^'\"]{1,256}['\"]", "[VALUE]", scrubbed)
+    scrubbed = " ".join(scrubbed.split())[:240].strip(" \t\r\n:;,-")
+    return {
+        "engine_error_type": re.sub(r"[^A-Za-z0-9_.-]", "_", type(exc).__name__)[:80],
+        "engine_error_reason": scrubbed or "[details redacted]",
+    }
+
+
+def _redact_ipv6(value):
+    try:
+        ipaddress.IPv6Address(value)
+    except ipaddress.AddressValueError:
+        return value
+    return "[ADDRESS]"
+
+
+def _copy_failure(exc, *, family, hour):
+    context = {
+        "manual_cleanup_required": True,
+        "copy_attempted": True,
+        "family": family,
+        "dayPK": hour.strftime("%Y%m%d"),
+        "hourPK": hour.strftime("%H"),
+        **_sanitized_engine_diagnostic(exc),
+    }
+    error = CompactionError(
+        "S3 COPY failed; partial output may remain and requires manual inspection"
+    )
+    error.rc03_context = context
+    return error
 
 
 def _secret(conn, session, *, profile, region, resolved=False):
@@ -846,6 +910,8 @@ def append_jsonl(path, record):
         "s3_access_denied",
         "manual_cleanup_required",
         "copy_attempted",
+        "engine_error_type",
+        "engine_error_reason",
         "family",
         "dayPK",
         "hourPK",
@@ -1104,18 +1170,8 @@ def _compact_s3_hour(
         copy_started = time.monotonic()
         try:
             copy_result = conn.execute(copy_sql, params).fetchall()
-        except Exception:
-            error = CompactionError(
-                "S3 COPY failed; partial output may remain and requires manual "
-                "inspection"
-            )
-            error.rc03_context = {
-                "manual_cleanup_required": True,
-                "copy_attempted": True,
-                "family": family,
-                "dayPK": hour.strftime("%Y%m%d"),
-                "hourPK": hour.strftime("%H"),
-            }
+        except Exception as exc:
+            error = _copy_failure(exc, family=family, hour=hour)
             raise error from None
         phase_timings["copy"] = round(time.monotonic() - copy_started, 3)
         output_inventory_started = time.monotonic()
@@ -1213,6 +1269,8 @@ def compact_s3_hour(*args, **kwargs):
         family = args[4] if len(args) > 4 else kwargs.get("family")
         if isinstance(hour, datetime) and family:
             context = getattr(exc, "rc03_context", {})
+            if limits.stage == "copy" and not isinstance(exc, CompactionError):
+                context.update(_sanitized_engine_diagnostic(exc))
             context.setdefault("family", family)
             context.setdefault("dayPK", hour.strftime("%Y%m%d"))
             context.setdefault("hourPK", hour.strftime("%H"))

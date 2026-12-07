@@ -63,6 +63,13 @@ def fixtures(root: Path) -> None:
       NULL::VARCHAR FileMd5, NULL::VARCHAR FileSha2, NULL::BIGINT StartTime,
       'windows'::VARCHAR ObservationClockDomain"""
     _write(process_root / "process.parquet", process_sql)
+    _write(
+        process_root / "process-stop.parquet",
+        process_sql.replace("'START'::VARCHAR", "'STOP'::VARCHAR")
+        .replace("'EXEC_SUCCESS'::VARCHAR", "NULL::VARCHAR")
+        .replace("'refresh'::VARCHAR", "NULL::VARCHAR")
+        .replace("'key'::VARCHAR", "NULL::VARCHAR"),
+    )
     net_root = root / "raw_process_conn_incr" / f"dayPK={day}" / f"hourPK={hour}"
     network = """SELECT 'agent'::VARCHAR AgentId, 'host'::VARCHAR Hostname,
       'hash-child'::VARCHAR PidHash, 'worker'::VARCHAR ProcessName,
@@ -109,6 +116,33 @@ def fixtures(root: Path) -> None:
           'worker'::VARCHAR command, 'host'::VARCHAR hostname,
           ''::VARCHAR cgroup_path, ''::VARCHAR container_runtime,
           ''::VARCHAR container_id""",
+    )
+    host_root = root / "raw_host" / f"dayPK={day}" / f"hourPK={hour}"
+    _write(
+        host_root / "host.parquet",
+        """SELECT 'Wintap'::VARCHAR MessageType, 'host'::VARCHAR Hostname,
+          'Refresh'::VARCHAR ActivityType, 'agent'::VARCHAR AgentId,
+          'x64'::VARCHAR Arch, 'domain'::VARCHAR Domain,
+          'workstation'::VARCHAR DomainRole, 'Windows'::VARCHAR OS,
+          'synthetic'::VARCHAR OSVersion, '1.0'::VARCHAR WintapVersion,
+          '1.0'::VARCHAR ETLVersion, NULL::VARCHAR Collectors,
+          NULL::VARCHAR RuntimeCapabilitiesJson, 0::INTEGER PID,
+          4::INTEGER ProcessorCount, 1767225600::BIGINT EventTime,
+          1767225600::BIGINT ReceiveTime, 2500::BIGINT ProcessorSpeed,
+          1767225600::BIGINT LastBoot, false::BOOLEAN HasBattery""",
+    )
+    # Registry exists only in retained raw data; compacted mode must not fall
+    # back to this same-window observation when that family is absent.
+    _write(
+        root / "raw_process_registry" / f"dayPK={day}" / f"hourPK={hour}" / "registry.parquet",
+        """SELECT 'agent'::VARCHAR AgentId, 'READ'::VARCHAR ActivityType,
+          'worker'::VARCHAR ProcessName, NULL::VARCHAR Reg_Data, 1::INTEGER EventCount,
+          134117856000000000::BIGINT FirstSeenMs,
+          134117856001000000::BIGINT LastSeenMs, 42::INTEGER PID,
+          'hash-child'::VARCHAR PidHash, 'host'::VARCHAR HostHame,
+          'Software\\Example'::VARCHAR Reg_Path, 'value'::VARCHAR Reg_Value,
+          'registry-id'::VARCHAR Reg_Id_Hash, 'Wintap'::VARCHAR MessageType,
+          1767225600::BIGINT EventTime""",
     )
 
 
@@ -168,6 +202,7 @@ def test_local_dbt_selected_mode_builds_with_sparse_hours_and_tcp_udp(tmp_path, 
             "raw_process_conn_incr",
             "raw_process_file",
             "pidstat",
+            "raw_host",
         ],
         check=False,
         cwd=ROOT,
@@ -202,26 +237,43 @@ def test_local_dbt_selected_mode_builds_with_sparse_hours_and_tcp_udp(tmp_path, 
         text=True,
     )
     assert checked.returncode == 0, checked.stderr
-    operation = run_dbt(
-        env, tmp_path / "preflight", "run-operation", "validate_raw_sensor_source"
-    )
+    operation = run_dbt(env, tmp_path / "preflight", "run-operation", "validate_raw_sensor_source")
     assert operation.returncode == 0, operation.stdout + operation.stderr
-    build = run_dbt(
-        env,
-        tmp_path / "build",
-        "build",
-        "--select",
-        "stg_raw_process",
-        "process",
-        "stg_raw_process_conn_incr",
-        "process_conn_incr",
-        "stg_raw_process_file",
-        "process_file",
-        "stg_pidstat_metrics",
-        "pidstat_metrics",
-    )
+    build_dir = tmp_path / "build"
+    if mode == "compacted":
+        build_dir.mkdir(parents=True, exist_ok=True)
+        # Exercise the default full build under both Make command-line assignment
+        # and `-e` environment precedence attempts to select raw instead.
+        env["WINTAP_DBT_INPUT_MODE"] = "raw"
+        env["DBT_LOG_PATH"] = str(build_dir / "logs")
+        env["DBT_TARGET_PATH"] = str(build_dir / "target")
+        build = subprocess.run(
+            [
+                "make",
+                "-e",
+                "dbt-build-compacted",
+                "WINTAP_DBT_INPUT_MODE=raw",
+                "DBT_BUILD_ARGS=--vars",
+            ],
+            check=False,
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=240,
+        )
+    else:
+        build = run_dbt(
+            env,
+            build_dir,
+            "build",
+            "--select",
+            "+process_summary",
+            "+pidstat_process_summary",
+        )
     assert build.returncode == 0, build.stdout + build.stderr
     if mode == "compacted":
+        assert "ERROR=0" in build.stdout
         sql_files = list((tmp_path / "build" / "target" / "compiled").rglob("*.sql"))
         assert sql_files
         scans = [path.read_text() for path in sql_files]
@@ -231,22 +283,66 @@ def test_local_dbt_selected_mode_builds_with_sparse_hours_and_tcp_udp(tmp_path, 
         assert all("hive_partitioning=false" in text.lower() for text in selected_reads)
         assert all(str(raw_root) not in text for text in selected_reads)
     with duckdb.connect(env["WINTAP_DBT_DATABASE"], read_only=True) as conn:
-        assert conn.execute("select count(*) from stg_raw_process").fetchone() == (1,)
+        assert conn.execute("select count(*) from stg_raw_process").fetchone() == (2,)
         assert conn.execute(
-            "select count(*) from stg_raw_process_conn_incr"
-        ).fetchone() == (2,)
+            "select upper(ActivityType), count(*) from stg_raw_process " "group by 1 order by 1"
+        ).fetchall() == [("START", 1), ("STOP", 1)]
+        assert conn.execute(
+            "select count(*) from stg_raw_process "
+            "where upper(ActivityType) = 'STOP' and ExecutionObservationKind is null "
+            "and StartTime is null"
+        ).fetchone() == (1,)
+        assert conn.execute("select count(*) from process").fetchone() == (1,)
+        if mode == "compacted":
+            assert conn.execute("select count(*) from process_path").fetchone() == (1,)
+        assert conn.execute(
+            "select num_process_start, num_process_stop, process_term is not null " "from process"
+        ).fetchone() == (1, 1, True)
+        assert conn.execute("select count(*) from stg_raw_process_conn_incr").fetchone() == (2,)
         assert conn.execute(
             "select lower(protoPK), count(*) from stg_raw_process_conn_incr "
             "group by 1 order by 1"
         ).fetchall() == [("tcp", 1), ("udp", 1)]
-        assert conn.execute("select count(*) from stg_raw_process_file").fetchone() == (
-            1,
+        assert conn.execute(
+            "select typeof(dayPK), typeof(hourPK) " "from stg_raw_process_conn_incr limit 1"
+        ).fetchone() == (("VARCHAR", "VARCHAR") if mode == "compacted" else ("BIGINT", "VARCHAR"))
+        assert conn.execute("select count(*) from stg_raw_process_file").fetchone() == (1,)
+        assert conn.execute("select count(*) from process_net_summary").fetchone() == (1,)
+        assert conn.execute(
+            "select num_raw_rows, net_total_events, net_total_size, "
+            "tcp_send_size, udp_send_size from process_net_summary"
+        ).fetchone() == (2, 4, 20, 10, 10)
+        assert conn.execute("select count(*) from process_file_summary").fetchone() == (1,)
+        assert conn.execute(
+            "select Read_Bytes, Read_Events, num_raw_rows from process_file_summary"
+        ).fetchone() == (10, 2, 1)
+        assert conn.execute("select count(*) from process_summary").fetchone() == (1,)
+        assert conn.execute("select count(*) from process_registry_summary").fetchone() == (
+            1 if mode == "raw" else 0,
+        )
+        assert conn.execute("select count(*) from pidstat_process_summary").fetchone() == (
+            2 if mode == "raw" else 1,
         )
         assert conn.execute("select count(*) from pidstat_metrics").fetchone() == (
             2 if mode == "raw" else 1,
         )
+        if mode == "compacted":
+            assert conn.execute("select count(*) from host").fetchone() == (1,)
+            for empty_model in (
+                "stg_raw_macip",
+                "stg_raw_imageload",
+                "stg_raw_selinuxavc",
+                "stg_raw_selinuxinteraction",
+                "stg_raw_selinuxtransition",
+            ):
+                assert conn.execute(f"select count(*) from {empty_model}").fetchone() == (0,)
+        pidstat_filename = conn.execute(
+            "select filename from stg_pidstat_metrics limit 1"
+        ).fetchone()[0]
+        expected_input_root = compacted_root if mode == "compacted" else raw_root
+        assert str(expected_input_root) in pidstat_filename
     if mode == "compacted":
-        assert conn_raw_read_count(env, raw_root) == 1
+        assert conn_raw_read_count(env, raw_root) == 2
 
 
 def test_compacted_contract_mismatch_and_absent_window(tmp_path):
@@ -286,13 +382,9 @@ def test_compacted_contract_mismatch_and_absent_window(tmp_path):
     first = next(root.rglob("*.parquet"))
     with duckdb.connect() as conn:
         conn.execute("COPY (SELECT 1 AS pid) TO ? (FORMAT PARQUET)", [str(first)])
-    mismatch = run_dbt(
-        env, tmp_path / "mismatch", "build", "--select", "stg_raw_process"
-    )
+    mismatch = run_dbt(env, tmp_path / "mismatch", "build", "--select", "stg_raw_process")
     assert mismatch.returncode != 0
-    assert (
-        "does not match generated fixed v1 catalog" in mismatch.stdout + mismatch.stderr
-    )
+    assert "does not match generated fixed v1 catalog" in mismatch.stdout + mismatch.stderr
 
     empty = env_for(tmp_path / "empty", "compacted", tmp_path / "empty" / "compacted")
     empty["WINTAP_DBT_START_HOUR"] = "01"
@@ -301,9 +393,7 @@ def test_compacted_contract_mismatch_and_absent_window(tmp_path):
     empty_root.mkdir(parents=True)
     # A corrupt object outside the selected hour must not be used for schema
     # inference or footer validation when the asserted selected window is empty.
-    outside = (
-        empty_root / "raw_process" / "dayPK=20260101" / "hourPK=00" / "bad.parquet"
-    )
+    outside = empty_root / "raw_process" / "dayPK=20260101" / "hourPK=00" / "bad.parquet"
     outside.parent.mkdir(parents=True)
     outside.write_bytes(b"not parquet and intentionally outside selected window")
     operation = run_dbt(
@@ -398,19 +488,13 @@ def test_compacted_zero_row_shard_build_and_malformed_selected_rejection(tmp_pat
     env["WINTAP_DBT_START_HOUR"] = "01"
     env["WINTAP_DBT_END_HOUR"] = "01"
     fields = FAMILIES["raw_process"].columns
-    columns = ", ".join(
-        f'CAST(NULL AS {field.type}) AS "{field.name}"' for field in fields
-    )
+    columns = ", ".join(f'CAST(NULL AS {field.type}) AS "{field.name}"' for field in fields)
     shard = root / "raw_process/dayPK=20260101/hourPK=01/empty.parquet"
     shard.parent.mkdir(parents=True)
     with duckdb.connect() as conn:
         conn.execute(
             f"COPY (SELECT {columns} WHERE false) TO ? (FORMAT PARQUET, KV_METADATA "
-            "{'contract_id': '"
-            + CONTRACT_ID
-            + "', 'contract_digest': '"
-            + CONTRACT_DIGEST
-            + "'})",
+            "{'contract_id': '" + CONTRACT_ID + "', 'contract_digest': '" + CONTRACT_DIGEST + "'})",
             [str(shard)],
         )
     build = run_dbt(
@@ -449,11 +533,7 @@ def test_compacted_zero_row_shard_build_and_malformed_selected_rejection(tmp_pat
     with duckdb.connect() as conn:
         conn.execute(
             "COPY (SELECT 1::INTEGER AS unexpected) TO ? (FORMAT PARQUET, KV_METADATA "
-            "{'contract_id': '"
-            + CONTRACT_ID
-            + "', 'contract_digest': '"
-            + CONTRACT_DIGEST
-            + "'})",
+            "{'contract_id': '" + CONTRACT_ID + "', 'contract_digest': '" + CONTRACT_DIGEST + "'})",
             [str(wrong_schema)],
         )
     schema_mismatch = run_dbt(
@@ -474,9 +554,7 @@ def test_compacted_zero_row_shard_build_and_malformed_selected_rejection(tmp_pat
     unknown = root / "unsupported_family/dayPK=20260101/hourPK=01/unknown.parquet"
     unknown.parent.mkdir(parents=True)
     with duckdb.connect() as conn:
-        conn.execute(
-            "COPY (SELECT 1 AS unexpected) TO ? (FORMAT PARQUET)", [str(unknown)]
-        )
+        conn.execute("COPY (SELECT 1 AS unexpected) TO ? (FORMAT PARQUET)", [str(unknown)])
     unsupported = run_dbt(
         env,
         tmp_path / "unsupported-route",
@@ -509,6 +587,43 @@ def conn_raw_read_count(env, raw_root: Path) -> int:
             "SELECT count(*) FROM read_parquet(?, hive_partitioning=true)",
             [str(raw_root / "raw_process/**/*.parquet")],
         ).fetchone()[0]
+
+
+@pytest.mark.parametrize(
+    ("make_args", "mode_env"),
+    [
+        (["-n"], {"WINTAP_DBT_INPUT_MODE": "raw"}),
+        (["-e", "-n"], {"WINTAP_DBT_INPUT_MODE": "raw"}),
+        (["-n", "WINTAP_DBT_INPUT_MODE=raw"], {}),
+        (["-e", "-n", "WINTAP_DBT_INPUT_MODE=raw"], {"WINTAP_DBT_INPUT_MODE": "raw"}),
+    ],
+)
+def test_make_compacted_targets_override_all_make_input_assignments(tmp_path, make_args, mode_env):
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("WINTAP_", "AWS_", "DUCKDB_"))
+    }
+    env.update(
+        WINTAP_DATA_ROOT=str(tmp_path),
+        WINTAP_DBT_START_DAY="20260101",
+        WINTAP_DBT_END_DAY="20260101",
+        WINTAP_DBT_COMPACTED_WINDOW_VALIDATED="true",
+        **mode_env,
+    )
+    result = subprocess.run(
+        ["make", *make_args, "dbt-build-compacted"],
+        check=False,
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    commands = result.stdout + result.stderr
+    assert "WINTAP_DBT_INPUT_MODE=compacted" in commands
+    assert "dbt build --project-dir wintap_dbt --profiles-dir wintap_dbt" in commands
+    assert "--vars" not in commands
 
 
 def test_offline_config_rejects_invalid_mode_and_overlapping_roots(tmp_path):
