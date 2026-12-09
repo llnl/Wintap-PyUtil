@@ -79,6 +79,91 @@ def test_task_limits_do_not_coerce_zero_output_caps():
         limits(max_output_files=0)
 
 
+def test_s3_client_uses_bounded_standard_retries_and_socket_timeouts(monkeypatch):
+    from raw_sensor_compact import s3_compaction
+
+    class Session:
+        def client(self, service, *, config):
+            assert service == "s3"
+            self.config = config
+            return object()
+
+    session = Session()
+    monkeypatch.setattr(
+        s3_compaction.boto3, "Session", lambda **kwargs: session
+    )
+    returned_session, client = s3_compaction.s3_session(
+        profile="default", region="us-east-1"
+    )
+    assert returned_session is session
+    assert client is not None
+    assert session.config.connect_timeout == 5
+    assert session.config.read_timeout == 30
+    assert session.config.retries["mode"] == "standard"
+    assert session.config.retries["total_max_attempts"] == 3
+
+
+def test_duckdb_2_http_retry_settings_are_supported_and_bounded(monkeypatch):
+    import duckdb
+
+    from raw_sensor_compact import s3_compaction
+
+    task_limits = limits(max_task_seconds=60)
+    statements = []
+
+    class Connection:
+        def execute(self, statement):
+            statements.append(statement)
+
+    monkeypatch.setattr(
+        s3_compaction.time,
+        "monotonic",
+        lambda: task_limits.started + 12.5,
+    )
+    s3_compaction._configure_http_retries(Connection(), task_limits)
+    assert statements == [
+        "SET http_timeout = 30",
+        "SET http_retries = 2",
+        "SET http_retry_wait_ms = 100",
+        "SET http_retry_backoff = 2.0",
+    ]
+    assert int(statements[0].rsplit(" ", 1)[1]) <= 47
+
+    with duckdb.connect() as connection:
+        for statement in statements:
+            connection.execute(statement)
+        actual = dict(
+            connection.execute(
+                "SELECT name, value FROM duckdb_settings() "
+                "WHERE name IN ('http_timeout', 'http_retries', "
+                "'http_retry_wait_ms', 'http_retry_backoff')"
+            ).fetchall()
+        )
+    assert actual == {
+        "http_timeout": "30",
+        "http_retries": "2",
+        "http_retry_wait_ms": "100",
+        "http_retry_backoff": "2.0",
+    }
+
+    monkeypatch.setattr(
+        s3_compaction.time,
+        "monotonic",
+        lambda: task_limits.started + 58.2,
+    )
+    statements.clear()
+    s3_compaction._configure_http_retries(Connection(), task_limits)
+    assert statements[0] == "SET http_timeout = 1"
+    monkeypatch.setattr(
+        s3_compaction.time,
+        "monotonic",
+        lambda: task_limits.started + 59.2,
+    )
+    with pytest.raises(CompactionError, match="remaining task budget"):
+        s3_compaction._configure_http_retries(Connection(), task_limits)
+
+
+
 def test_task_limit_pages_and_requests_are_per_hour():
     from raw_sensor_compact.s3_compaction import _list
 
@@ -329,6 +414,7 @@ def test_s3_network_tcp_udp_inventory_projection_copy_readback_route(
     )
     assert not any("hash(" in sql for sql in operations)
     assert not any('GROUP BY "Protocol"' in sql for sql in operations)
+    assert sum(sql.startswith("COPY (") for sql in operations) == 1
     copied = (
         real_connect(":memory:")
         .execute(

@@ -119,9 +119,9 @@ def s3_session(*, profile=None, region=None):
     client = session.client(
         "s3",
         config=Config(
-            connect_timeout=3,
-            read_timeout=3,
-            retries={"total_max_attempts": 1, "mode": "standard"},
+            connect_timeout=5,
+            read_timeout=30,
+            retries={"total_max_attempts": 3, "mode": "standard"},
             request_checksum_calculation="when_required",
             response_checksum_validation="when_required",
         ),
@@ -381,6 +381,22 @@ class _DeadlineConnection:
 
 def _sql_string(value):
     return "'" + str(value).replace("'", "''") + "'"
+
+
+def _configure_http_retries(conn, limits):
+    """Configure DuckDB's per-request retry policy within the task deadline."""
+    remaining_seconds = limits.max_task_seconds - (
+        time.monotonic() - limits.started
+    )
+    http_timeout = min(30, int(remaining_seconds))
+    if http_timeout < 1:
+        raise CompactionError(
+            "Insufficient remaining task budget to configure S3 HTTP timeout"
+        )
+    conn.execute(f"SET http_timeout = {http_timeout}")
+    conn.execute("SET http_retries = 2")
+    conn.execute("SET http_retry_wait_ms = 100")
+    conn.execute("SET http_retry_backoff = 2.0")
 
 
 def _match_file_metadata(by_file, uris, index):
@@ -1064,8 +1080,8 @@ def _compact_s3_hour(
         resolved_secret = _configure_secret(
             conn, session, profile=profile, region=region
         )
-        conn.execute(f"SET http_timeout = {max(1, min(4, limits.max_task_seconds))}")
-        conn.execute("SET http_retries = 0")
+        # Retries apply to individual HTTP requests, never to the enclosing COPY.
+        _configure_http_retries(conn, limits)
         # Keep DuckDB's shared HTTP pool useful for independent metadata lanes.
         # read_ahead_depth remains at DuckDB's memory-aware default (-1).
         conn.execute(f"SET async_threads = {min(max(16, threads * 4), 32)}")

@@ -2,7 +2,7 @@
 
 This standalone tool is pinned to **DuckDB 2.0.0**. It implements a fixed-contract
 transformation from retained producer Parquet to compacted Parquet, locally or by
-reading/writing directly with DuckDB over S3. It has no source-delete, retry,
+reading/writing directly with DuckDB over S3. It has no source-delete, whole-task retry,
 checkpoint, entity, or coordinator operations. Parent acceptance records RC-03 as
 accepted for bounded representative process/network/file/pidstat scope only; it does
 not certify all families/history or a hard network deadline. See the Analytics
@@ -40,6 +40,17 @@ Explicit non-overlapping UTC ranges are operator-assigned;
 the tool does not coordinate workers. No STS identity call is made. Existing output
 hours are skipped, raw sources are retained, and failures after COPY may require
 manual inspection/removal of only that exact derived hour before retry.
+
+The S3 boto3 client uses botocore standard retry handling with **3 total attempts
+(initial request plus up to 2 retries)**, 5-second connect timeout, and 30-second
+read timeout. DuckDB 2.0 `httpfs` uses up to **2 retries per HTTP request**, with
+100 ms base wait, 2x backoff, and a timeout capped at 30 seconds and the remaining
+task budget. These are transport/request retries only: the compactor never replays
+a whole hour or retries the enclosing DuckDB COPY after a failure. A failed COPY
+can have an ambiguous final PUT or partial output; inspect the exact destination
+hour and do not assume it is safe to rerun. SDK retry handling uses standard
+transient error classification; it does not force retries for ordinary 400/403
+responses.
 
 The `--max-task-requests` and `--max-list-pages` counters bound **boto3 SDK** calls
 only; DuckDB `httpfs` HEAD/GET/PUT/multipart requests, retries, and their traffic
