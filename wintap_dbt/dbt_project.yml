@@ -14,6 +14,8 @@ snapshot-paths: ['snapshots']
 on-run-start:
   - "{{ configure_raw_sensor_access() }}"
   - "{{ validate_compacted_footer_contract() }}"
+on-run-end:
+  - "{{ cleanup_compacted_manifest_inventory() }}"
 
 target-path: 'target'
 clean-targets:
@@ -29,6 +31,10 @@ vars:
   start_hour: "{{ env_var('WINTAP_DBT_START_HOUR', '') }}"
   end_hour: "{{ env_var('WINTAP_DBT_END_HOUR', '') }}"
   compacted_window_validated: "{{ env_var('WINTAP_DBT_COMPACTED_WINDOW_VALIDATED', '') }}"
+  compacted_effective_start_day: "{{ env_var('WINTAP_DBT_EFFECTIVE_START_DAY', '') }}"
+  compacted_effective_end_day: "{{ env_var('WINTAP_DBT_EFFECTIVE_END_DAY', '') }}"
+  compacted_effective_start_hour: "{{ env_var('WINTAP_DBT_EFFECTIVE_START_HOUR', '') }}"
+  compacted_effective_end_hour: "{{ env_var('WINTAP_DBT_EFFECTIVE_END_HOUR', '') }}"
 
 models:
   wintap_dbt:

@@ -98,6 +98,30 @@
     {{ return(value in ['1', 'true', 'yes', 'on']) }}
 {%- endmacro %}
 
+{% macro compacted_effective_start_day() -%}
+    {{ return(var('compacted_effective_start_day', '') or var('start_day') | string) }}
+{%- endmacro %}
+
+{% macro compacted_effective_end_day() -%}
+    {%- if execute and input_mode() == 'compacted' -%}
+        {%- set rows = run_query("select effective_end_day from main.__wintap_compacted_manifest_state where invocation_id = '" ~ (invocation_id | replace("'", "''")) ~ "'") -%}
+        {%- if rows is not none and rows.rows | length == 1 -%}{{ return(rows.rows[0][0]) }}{%- endif -%}
+    {%- endif -%}
+    {{ return(var('compacted_effective_end_day', '') or env_var('WINTAP_DBT_EFFECTIVE_END_DAY', '') or var('end_day') | string) }}
+{%- endmacro %}
+
+{% macro compacted_effective_start_hour() -%}
+    {{ return(var('compacted_effective_start_hour', '') or start_hour_pk()) }}
+{%- endmacro %}
+
+{% macro compacted_effective_end_hour() -%}
+    {%- if execute and input_mode() == 'compacted' -%}
+        {%- set rows = run_query("select effective_end_hour from main.__wintap_compacted_manifest_state where invocation_id = '" ~ (invocation_id | replace("'", "''")) ~ "'") -%}
+        {%- if rows is not none and rows.rows | length == 1 -%}{{ return(rows.rows[0][0]) }}{%- endif -%}
+    {%- endif -%}
+    {{ return(var('compacted_effective_end_hour', '') or env_var('WINTAP_DBT_EFFECTIVE_END_HOUR', '') or end_hour_pk()) }}
+{%- endmacro %}
+
 {# Return the inclusive lower hour bound for partition filtering. #}
 {% macro start_hour_pk() -%}
     {{ return(normalized_hour(var('start_hour'), '00')) }}
@@ -195,10 +219,11 @@
 
 {# Keep only requested globs that currently contain at least one file. #}
 {% macro matching_raw_sensor_partition_globs(event_type) -%}
+    {%- if input_mode() == 'compacted' -%}
+        {{ return(compacted_family_files(event_type)) }}
+    {%- endif -%}
     {%- set requested_globs =
-        compacted_family_partition_globs(event_type)
-        if input_mode() == 'compacted'
-        else raw_sensor_partition_globs(event_type)
+        raw_sensor_partition_globs(event_type)
     -%}
     {%- if not execute -%}
         {{ return(requested_globs) }}
@@ -222,9 +247,9 @@
 {% macro compacted_family_partition_globs(event_type) -%}
     {%- set root = selected_event_path(event_type) -%}
     {%- set ns = namespace(globs=[]) -%}
-    {%- for day_pk in requested_day_pks() -%}
-        {%- set day_start_hour = start_hour_pk() if day_pk == var('start_day') else '00' -%}
-        {%- set day_end_hour = end_hour_pk() if day_pk == var('end_day') else '23' -%}
+    {%- for day_pk in compacted_effective_day_pks() -%}
+        {%- set day_start_hour = compacted_effective_start_hour() if day_pk == compacted_effective_start_day() else '00' -%}
+        {%- set day_end_hour = compacted_effective_end_hour() if day_pk == compacted_effective_end_day() else '23' -%}
         {%- for hour_int in range(day_start_hour | int, (day_end_hour | int) + 1) -%}
             {% do ns.globs.append(root ~ '/dayPK=' ~ day_pk ~ '/hourPK=' ~ ('%02d' % hour_int) ~ '/**/*.parquet') %}
         {%- endfor -%}
@@ -232,8 +257,38 @@
     {{ return(ns.globs) }}
 {%- endmacro %}
 
+{% macro compacted_effective_day_pks() -%}
+    {%- set start_value = compacted_effective_start_day() -%}
+    {%- set end_value = compacted_effective_end_day() -%}
+    {%- set start_dt = modules.datetime.datetime.strptime(start_value, '%Y%m%d') -%}
+    {%- set end_dt = modules.datetime.datetime.strptime(end_value, '%Y%m%d') -%}
+    {%- set ns = namespace(days=[]) -%}
+    {%- for _ in range((end_dt - start_dt).days + 1) -%}
+        {% do ns.days.append((start_dt + modules.datetime.timedelta(days=loop.index0)).strftime('%Y%m%d')) %}
+    {%- endfor -%}
+    {{ return(ns.days) }}
+{%- endmacro %}
+
+{% macro compacted_family_files(event_type) -%}
+    {%- if not execute -%}
+        {{ return([]) }}
+    {%- endif -%}
+    {%- set family = compacted_family_name(event_type) -%}
+    {%- set escaped_id = invocation_id | replace("'", "''") -%}
+    {%- set escaped_family = family | replace("'", "''") -%}
+    {%- set rows = run_query("select path from main.__wintap_compacted_manifest_files where invocation_id = '" ~ escaped_id ~ "' and family = '" ~ escaped_family ~ "' order by path") -%}
+    {%- set ns = namespace(paths=[]) -%}
+    {%- if rows is not none -%}
+        {%- for row in rows.rows -%}{% do ns.paths.append(row[0]) %}{%- endfor -%}
+    {%- endif -%}
+    {{ return(ns.paths) }}
+{%- endmacro %}
+
 {# Prefer existing globs at runtime, but fall back to requested globs for compilation. #}
 {% macro raw_sensor_partition_globs_for_scan(event_type) -%}
+    {%- if input_mode() == 'compacted' -%}
+        {{ return(compacted_family_files(event_type)) }}
+    {%- endif -%}
     {%- set matching_globs = matching_raw_sensor_partition_globs(event_type) -%}
     {%- if matching_globs | length > 0 -%}
         {{ return(matching_globs) }}
@@ -267,10 +322,16 @@
 
 {# Build the inclusive day/hour predicate used after parquet_scan. #}
 {% macro partition_filter(alias='') -%}
+    {%- set compacted = input_mode() == 'compacted' -%}
+    {%- set start_day = compacted_effective_start_day() if compacted else var('start_day') | string -%}
+    {%- set end_day = compacted_effective_end_day() if compacted else var('end_day') | string -%}
+    {%- set start_hour = compacted_effective_start_hour() if compacted else start_hour_pk() -%}
+    {%- set end_hour = compacted_effective_end_hour() if compacted else end_hour_pk() -%}
     {%- if not hour_window_enabled() -%}
-        {{ day_filter(alias) }}
+        {%- set prefix = alias ~ '.' if alias else '' -%}
+        cast({{ prefix }}dayPK as bigint) between {{ start_day }} and {{ end_day }}
     {%- else -%}
         {%- set prefix = alias ~ '.' if alias else '' -%}
-        (cast({{ prefix }}dayPK as bigint) * 100 + cast({{ prefix }}hourPK as bigint)) between {{ (var('start_day') | int) * 100 + (start_hour_pk() | int) }} and {{ (var('end_day') | int) * 100 + (end_hour_pk() | int) }}
+        (cast({{ prefix }}dayPK as bigint) * 100 + cast({{ prefix }}hourPK as bigint)) between {{ (start_day | int) * 100 + (start_hour | int) }} and {{ (end_day | int) * 100 + (end_hour | int) }}
     {%- endif -%}
 {%- endmacro %}

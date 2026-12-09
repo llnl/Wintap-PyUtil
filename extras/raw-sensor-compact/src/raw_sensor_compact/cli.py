@@ -13,11 +13,17 @@ import duckdb
 
 from .config import CompactionError, separate_roots, utc_hour
 from .contracts import FAMILIES
-from .local_compaction import compact_local_hour
+from .local_compaction import _footer_columns, compact_local_hour
+from .manifests import (
+    build_manifest,
+    publish_local_manifest,
+    source_inventory_digest,
+)
 from .s3_compaction import (
     TaskLimits,
     append_jsonl,
     compact_s3_hour,
+    s3_location,
     s3_roots_separate,
     s3_session,
 )
@@ -94,7 +100,163 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--temp-limit")
     result.add_argument("--worker-id", help="operator-assigned S3 worker label")
     result.add_argument("--max-selected-hours", type=int, default=100000)
+    result.add_argument(
+        "--finalize-manifests",
+        action="store_true",
+        help="publish one all-family manifest per hour after this invocation succeeds",
+    )
+    result.add_argument(
+        "--run-id", help="operator-assigned opaque run identity for manifests"
+    )
+    result.add_argument(
+        "--backfill-manifests",
+        action="store_true",
+        help="read-only assess legacy hours; reports evidence gaps and never publishes",
+    )
     return result
+
+
+def _backfill_local_manifest(conn, source, destination, hour):
+    """Assess historical shards without treating absence as evidence."""
+    from .contracts import CONTRACT_DIGEST, CONTRACT_ID
+
+    destination_digest = source_inventory_digest(destination, hour)
+    source_base = Path(source)
+    has_raw_files = False
+    for family in FAMILIES:
+        source_hour = (
+            source_base / family / f"dayPK={hour:%Y%m%d}" / f"hourPK={hour:%H}"
+        )
+        if source_hour.exists() and any(source_hour.rglob("*")):
+            has_raw_files = True
+            break
+    total_files = 0
+    families_with_shards = 0
+    for family in sorted(FAMILIES):
+        hour_dir = (
+            Path(destination) / family / f"dayPK={hour:%Y%m%d}" / f"hourPK={hour:%H}"
+        )
+        files = []
+        if hour_dir.is_dir():
+            for path in sorted(hour_dir.rglob("*")):
+                if path.is_symlink():
+                    raise CompactionError(
+                        f"Historical output contains a symlink for {family}"
+                    )
+                if path.is_file():
+                    if path.suffix.lower() != ".parquet":
+                        raise CompactionError(
+                            f"Historical output contains a non-Parquet file: {family}"
+                        )
+                    files.append(path)
+        if files:
+            families_with_shards += 1
+            expected = [
+                (column.name, column.type) for column in FAMILIES[family].columns
+            ]
+            for path in files:
+                if path.is_symlink() or _footer_columns(conn, path) != expected:
+                    raise CompactionError(
+                        f"Historical output schema differs from contract for {family}"
+                    )
+                metadata = {
+                    key.decode(): value.decode()
+                    for key, value in conn.execute(
+                        "select key, value from parquet_kv_metadata(?)", [str(path)]
+                    ).fetchall()
+                }
+                if (
+                    metadata.get("contract_id") != CONTRACT_ID
+                    or metadata.get("contract_digest") != CONTRACT_DIGEST
+                ):
+                    raise CompactionError(
+                        f"Historical output footer contract differs for {family}"
+                    )
+            total_files += len(files)
+    if source_inventory_digest(destination, hour) != destination_digest:
+        raise CompactionError("Historical backfill must not mutate compacted shards")
+    return {
+        "hour": hour.isoformat(),
+        "status": "blocked_no_durable_evidence"
+        if has_raw_files
+        else "blocked_source_absence_is_not_evidence",
+        "schema_and_contract_validated_shards": total_files,
+        "families_with_shards": families_with_shards,
+        "families_without_shards": len(FAMILIES) - families_with_shards,
+        "reason": (
+            "raw source files remain but original task receipts are unavailable"
+            if has_raw_files
+            else (
+                "current source absence cannot prove historical family outcomes "
+                "or source identity"
+            )
+        ),
+    }
+
+
+def _backfill_s3_inventory(client, bucket, root_prefix, hour):
+    from .s3_compaction import _prefix
+
+    outcomes = []
+    all_keys = []
+    pages = 0
+    for family in sorted(FAMILIES):
+        prefix = (
+            "/".join(
+                part
+                for part in (root_prefix, _prefix(family, hour).rstrip("/"))
+                if part
+            )
+            + "/"
+        )
+        token = None
+        family_keys = []
+        while True:
+            pages += 1
+            if pages > 4096:
+                raise CompactionError(
+                    "Historical S3 listing exceeds bounded page count"
+                )
+            request = {"Bucket": bucket, "Prefix": prefix, "MaxKeys": 1000}
+            if token:
+                request["ContinuationToken"] = token
+            try:
+                response = client.list_objects_v2(**request)
+            except Exception:
+                raise CompactionError(
+                    "Unable to validate historical S3 inventory"
+                ) from None
+            for item in response.get("Contents", []):
+                key = item.get("Key")
+                if (
+                    not isinstance(key, str)
+                    or not key.startswith(prefix)
+                    or not key.lower().endswith(".parquet")
+                ):
+                    raise CompactionError(
+                        "Historical S3 inventory contains an unsafe object"
+                    )
+                family_keys.append(key)
+                if len(all_keys) + len(family_keys) > 100_000:
+                    raise CompactionError(
+                        "Historical S3 inventory exceeds object limit"
+                    )
+            if not response.get("IsTruncated"):
+                break
+            token = response.get("NextContinuationToken")
+            if not token:
+                raise CompactionError(
+                    "Historical S3 listing omitted continuation token"
+                )
+        all_keys.extend(family_keys)
+        outcomes.append(
+            {
+                "family": family,
+                "status": "merged" if family_keys else "empty",
+                "keys": family_keys,
+            }
+        )
+    return outcomes, all_keys
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -108,6 +270,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.threads is None:
             args.threads = 4 if s3_mode else 2
         if s3_mode:
+            if args.backfill_manifests:
+                if args.finalize_manifests:
+                    raise CompactionError("S3 historical backfill is read-only")
             if not args.source_root.startswith(
                 "s3://"
             ) or not args.destination_root.startswith("s3://"):
@@ -139,9 +304,22 @@ def main(argv: list[str] | None = None) -> int:
             raise CompactionError("Maximum selected-hour count must be positive")
         if int((end - start).total_seconds() // 3600) > args.max_selected_hours:
             raise CompactionError("Selected hour-range count exceeds configured limit")
+        if args.backfill_manifests and args.finalize_manifests:
+            raise CompactionError(
+                "Historical backfill is read-only and cannot be combined with "
+                "normal compaction finalization"
+            )
+        if (args.finalize_manifests or args.backfill_manifests) and set(
+            args.families
+        ) != set(FAMILIES):
+            raise CompactionError(
+                "Manifest publication requires all fixed-contract families"
+            )
+        if args.finalize_manifests and not args.run_id:
+            raise CompactionError("Manifest publication requires --run-id")
         if args.target_size_bytes <= 0:
             raise CompactionError("Target size must be positive")
-        if not s3_mode and not source.is_dir():
+        if not s3_mode and not source.is_dir() and not args.backfill_manifests:
             raise CompactionError(
                 "Local source root does not exist or is not a directory"
             )
@@ -230,6 +408,45 @@ def main(argv: list[str] | None = None) -> int:
                 session, client = s3_session(profile=args.profile, region=args.region)
                 hour = start
                 while hour < end:
+                    hour_outcomes = []
+                    if args.backfill_manifests:
+                        out_bucket, out_prefix = s3_location(destination)
+                        src_bucket, src_prefix = s3_location(source)
+                        planned, output_keys = _backfill_s3_inventory(
+                            client, out_bucket, out_prefix, hour
+                        )
+                        _, source_keys = _backfill_s3_inventory(
+                            client, src_bucket, src_prefix, hour
+                        )
+                        print(
+                            json.dumps(
+                                {
+                                    "hour": hour.isoformat(),
+                                    "status": "blocked_no_durable_evidence"
+                                    if source_keys
+                                    else "blocked_source_absence_is_not_evidence",
+                                    "output_objects_seen_not_schema_validated": len(
+                                        output_keys
+                                    ),
+                                    "source_objects_present": len(source_keys),
+                                    "families_with_output": sum(
+                                        item["status"] == "merged" for item in planned
+                                    ),
+                                    "reason": (
+                                        "S3 backfill needs receipts and inventory; "
+                                        "listings alone are insufficient."
+                                    ),
+                                },
+                                sort_keys=True,
+                            )
+                        )
+                        hour += timedelta(hours=1)
+                        continue
+                    source_digest = (
+                        source_inventory_digest(source, hour, client=client)
+                        if args.finalize_manifests
+                        else None
+                    )
                     for family in sorted(set(args.families)):
                         task_started = time.monotonic()
                         stage = "inventory"
@@ -261,6 +478,13 @@ def main(argv: list[str] | None = None) -> int:
                                 profile=args.profile,
                                 region=args.region,
                             )
+                            if (
+                                args.finalize_manifests
+                                and result.get("status") == "skipped_existing"
+                            ):
+                                raise CompactionError(
+                                    "Cannot finalize from skipped-existing output"
+                                )
                             stage = "complete"
                         except Exception as exc:
                             _append_failure(
@@ -288,9 +512,31 @@ def main(argv: list[str] | None = None) -> int:
                         result["elapsed_seconds"] = round(
                             time.monotonic() - task_started, 3
                         )
+                        if result.get("output_inventory"):
+                            result["output_inventory"] = [
+                                {"key": item} if isinstance(item, str) else item
+                                for item in result["output_inventory"]
+                            ]
                         if report_path:
                             append_jsonl(str(report_path), result)
                         tasks_completed += 1
+                        hour_outcomes.append(result)
+                    if args.finalize_manifests:
+                        if (
+                            source_inventory_digest(source, hour, client=client)
+                            != source_digest
+                        ):
+                            raise CompactionError(
+                                "Source inventory changed while the hour was compacted"
+                            )
+                        body = build_manifest(
+                            hour,
+                            args.run_id,
+                            hour_outcomes,
+                            source_inventory_digest=source_digest,
+                        )
+                        publish_local_manifest(destination, body, hour, client=client)
+                    hour_outcomes = []
                     hour += timedelta(hours=1)
             else:
                 with duckdb.connect(
@@ -298,6 +544,19 @@ def main(argv: list[str] | None = None) -> int:
                 ) as conn:
                     hour = start
                     while hour < end:
+                        if args.backfill_manifests:
+                            body = _backfill_local_manifest(
+                                conn, source, destination, hour
+                            )
+                            print(json.dumps(body, sort_keys=True))
+                            hour += timedelta(hours=1)
+                            continue
+                        hour_outcomes = []
+                        source_digest = (
+                            source_inventory_digest(source, hour)
+                            if args.finalize_manifests
+                            else None
+                        )
                         for family in sorted(set(args.families)):
                             task_started = time.monotonic()
                             try:
@@ -309,6 +568,13 @@ def main(argv: list[str] | None = None) -> int:
                                     hour,
                                     target_size_bytes=args.target_size_bytes,
                                 )
+                                if (
+                                    args.finalize_manifests
+                                    and result.get("status") == "skipped_existing"
+                                ):
+                                    raise CompactionError(
+                                        "Cannot finalize from skipped-existing output"
+                                    )
                             except Exception as exc:
                                 _append_failure(
                                     report_path,
@@ -327,6 +593,15 @@ def main(argv: list[str] | None = None) -> int:
                                     credential_source=None,
                                 )
                                 raise
+                            if result.get("files"):
+                                result["output_inventory"] = [
+                                    str(
+                                        Path(path)
+                                        .resolve()
+                                        .relative_to(destination.resolve())
+                                    )
+                                    for path in result["files"]
+                                ]
                             if report_path:
                                 result.update(
                                     {
@@ -339,6 +614,19 @@ def main(argv: list[str] | None = None) -> int:
                                 )
                                 append_jsonl(str(report_path), result)
                             tasks_completed += 1
+                            hour_outcomes.append(result)
+                        if args.finalize_manifests:
+                            if source_inventory_digest(source, hour) != source_digest:
+                                raise CompactionError(
+                                    "Source inventory changed while processing hour"
+                                )
+                            body = build_manifest(
+                                hour,
+                                args.run_id,
+                                hour_outcomes,
+                                source_inventory_digest=source_digest,
+                            )
+                            publish_local_manifest(destination, body, hour)
                         hour += timedelta(hours=1)
         except Exception:
             raise

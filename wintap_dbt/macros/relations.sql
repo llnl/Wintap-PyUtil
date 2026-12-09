@@ -1,18 +1,14 @@
 {# Scan one event type using exactly one selected contract and physical schema. #}
 {% macro parquet_relation(event_type) -%}
-    {%- if execute and matching_raw_sensor_partition_globs(event_type) | length == 0 -%}
-        {%- if input_mode() == 'compacted' -%}
-            {{ compacted_empty_relation(event_type) }}
-        {%- else -%}
-            {%- set all_files = all_event_globs(event_type) -%}
-            (select * from parquet_scan({{ raw_globs_sql(all_files) }}, hive_partitioning=1, union_by_name=true) where false)
-        {%- endif -%}
-    {%- else -%}
-    {%- if input_mode() == 'compacted' -%}
-        parquet_scan({{ raw_sensor_partition_globs_sql(event_type) }}, hive_partitioning=false, union_by_name=false)
+    {%- if execute and input_mode() == 'compacted' and compacted_family_files(event_type) | length == 0 -%}
+        {{ compacted_empty_relation(event_type) }}
+    {%- elif execute and input_mode() == 'compacted' -%}
+        parquet_scan({{ raw_globs_sql(compacted_family_files(event_type)) }}, hive_partitioning=false, union_by_name=false)
+    {%- elif execute and matching_raw_sensor_partition_globs(event_type) | length == 0 -%}
+        {%- set all_files = all_event_globs(event_type) -%}
+        (select * from parquet_scan({{ raw_globs_sql(all_files) }}, hive_partitioning=1, union_by_name=true) where false)
     {%- else -%}
         parquet_scan({{ raw_sensor_partition_globs_sql(event_type) }}, hive_partitioning=1, union_by_name=true)
-    {%- endif -%}
     {%- endif -%}
 {%- endmacro %}
 

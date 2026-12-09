@@ -41,16 +41,41 @@ the tool does not coordinate workers. No STS identity call is made. Existing out
 hours are skipped, raw sources are retained, and failures after COPY may require
 manual inspection/removal of only that exact derived hour before retry.
 
+### Hour manifests and compacted DBT status
+
+The opt-in `--finalize-manifests --run-id ID` mode processes **all 26 families** for
+each selected hour in one invocation and publishes one immutable, create-only
+`_manifests/dayPK=YYYYMMDD/hourPK=HH.json` manifest after verifying the all-family
+source inventory did not change. It refuses `skipped_existing` task outcomes; rerunning
+against previously written outputs is not evidence of a new finalization. Per-family
+tasks run sequentially in this invocation, so this is not a distributed-worker evidence
+aggregator. Conflicting manifests at an existing hour key fail closed.
+
+`--backfill-manifests` is diagnostic only and never publishes: it checks local existing
+shard schema/footer identity and reports why present source/output state cannot prove
+historical task outcomes or a common source snapshot. Its S3 assessment is listing-only,
+not shard-schema validation. Do not treat either report as qualification or as a
+backfill. No historical publication path exists until durable task/source receipts and
+an approved evidence workflow are available.
+
+Compacted DBT now requires manifests, validates selected listed shards, reads only their
+exact paths, clamps an unmanifested requested tail, and rejects an interior gap. The
+current DBT resolver has only been exercised with local filesystem roots. S3 manifest
+reads and DBT S3 exact-file scans are not qualified. The implementation does not yet
+provide immutable generations plus a current-generation pointer, crash-safe DBT inventory
+cleanup, or distributed finalization. **Do not cut over legacy compacted S3/production
+ranges** based on this development slice; see the Analytics hourly-compaction-manifests
+verification/checklist for remaining gates.
+
 The S3 boto3 client uses botocore standard retry handling with **3 total attempts
 (initial request plus up to 2 retries)**, 5-second connect timeout, and 30-second
 read timeout. DuckDB 2.0 `httpfs` uses up to **2 retries per HTTP request**, with
 100 ms base wait, 2x backoff, and a timeout capped at 30 seconds and the remaining
-task budget. These are transport/request retries only: the compactor never replays
-a whole hour or retries the enclosing DuckDB COPY after a failure. A failed COPY
-can have an ambiguous final PUT or partial output; inspect the exact destination
-hour and do not assume it is safe to rerun. SDK retry handling uses standard
-transient error classification; it does not force retries for ordinary 400/403
-responses.
+hourly task budget. These are transport/request retries only: the compactor never
+replays a whole hour or retries the enclosing DuckDB COPY after a failure. A failed
+COPY can have an ambiguous final PUT or partial output; inspect the exact destination
+hour and do not assume it is safe to rerun. SDK retry handling uses standard transient
+error classification; it does not force retries for ordinary 400/403 responses.
 
 The `--max-task-requests` and `--max-list-pages` counters bound **boto3 SDK** calls
 only; DuckDB `httpfs` HEAD/GET/PUT/multipart requests, retries, and their traffic

@@ -89,9 +89,7 @@ def test_s3_client_uses_bounded_standard_retries_and_socket_timeouts(monkeypatch
             return object()
 
     session = Session()
-    monkeypatch.setattr(
-        s3_compaction.boto3, "Session", lambda **kwargs: session
-    )
+    monkeypatch.setattr(s3_compaction.boto3, "Session", lambda **kwargs: session)
     returned_session, client = s3_compaction.s3_session(
         profile="default", region="us-east-1"
     )
@@ -162,6 +160,86 @@ def test_duckdb_2_http_retry_settings_are_supported_and_bounded(monkeypatch):
     with pytest.raises(CompactionError, match="remaining task budget"):
         s3_compaction._configure_http_retries(Connection(), task_limits)
 
+
+def test_s3_source_inventory_digest_is_deterministic_and_sensitive():
+    from raw_sensor_compact.manifests import source_inventory_digest
+
+    class Client:
+        def __init__(self):
+            self.items = []
+
+        def list_objects_v2(self, **kwargs):
+            return {
+                "Contents": [
+                    item
+                    for item in self.items
+                    if item["Key"].startswith(kwargs["Prefix"])
+                ],
+                "IsTruncated": False,
+            }
+
+    client = Client()
+    at = HOUR
+    empty = source_inventory_digest("s3://bucket/raw", at, client=client)
+    client.items = [
+        {
+            "Key": "raw/raw_process/dayPK=20260101/hourPK=00/source.parquet",
+            "Size": 5,
+            "ETag": '"one"',
+            "LastModified": HOUR,
+        }
+    ]
+    first = source_inventory_digest("s3://bucket/raw", at, client=client)
+    assert first != empty
+    assert source_inventory_digest("s3://bucket/raw", at, client=client) == first
+    client.items[0]["ETag"] = '"two"'
+    assert source_inventory_digest("s3://bucket/raw", at, client=client) != first
+
+
+def test_manifest_s3_publication_is_create_only_and_idempotent():
+    import json
+
+    from raw_sensor_compact.contracts import FAMILIES
+    from raw_sensor_compact.manifests import build_manifest, publish_local_manifest
+
+    outcomes = [
+        {
+            "family": family,
+            "dayPK": "20260101",
+            "hourPK": "00",
+            "status": "empty",
+        }
+        for family in FAMILIES
+    ]
+    body = build_manifest(
+        HOUR,
+        "s3-test",
+        outcomes,
+        source_inventory_digest="a" * 64,
+    )
+
+    class Conflict(Exception):
+        response = {"Error": {"Code": "PreconditionFailed"}}
+
+    class Client:
+        def __init__(self):
+            self.value = None
+
+        def put_object(self, **kwargs):
+            if self.value is not None:
+                raise Conflict()
+            self.value = kwargs["Body"]
+
+        def get_object(self, **kwargs):
+            return {"Body": type("Body", (), {"read": lambda _self: self.value})()}
+
+    client = Client()
+    path = publish_local_manifest("s3://bucket/compact", body, HOUR, client=client)
+    assert path.endswith("_manifests/dayPK=20260101/hourPK=00.json")
+    assert (
+        publish_local_manifest("s3://bucket/compact", body, HOUR, client=client) == path
+    )
+    assert json.loads(client.value)["manifest_digest"] == body["manifest_digest"]
 
 
 def test_task_limit_pages_and_requests_are_per_hour():

@@ -385,9 +385,7 @@ def _sql_string(value):
 
 def _configure_http_retries(conn, limits):
     """Configure DuckDB's per-request retry policy within the task deadline."""
-    remaining_seconds = limits.max_task_seconds - (
-        time.monotonic() - limits.started
-    )
+    remaining_seconds = limits.max_task_seconds - (time.monotonic() - limits.started)
     http_timeout = min(30, int(remaining_seconds))
     if http_timeout < 1:
         raise CompactionError(
@@ -1257,6 +1255,9 @@ def _compact_s3_hour(
         "output_bytes": out_bytes,
         "output_stored_bytes": out_bytes,
         "output_rows": out_count,
+        "output_inventory": [
+            {"key": item["Key"][len((dp + "/") if dp else "") :]} for item in out_items
+        ],
         "contract_id": CONTRACT_ID,
         "contract_digest": CONTRACT_DIGEST,
         "variant_counts": [],
