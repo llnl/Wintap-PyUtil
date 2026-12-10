@@ -14,6 +14,28 @@ feature verification for exact scope and retained evidence.
 
 #### S3 checkpoint workflow (new default)
 
+**Forgot where you left off?** Run this anytime, including during an active run:
+
+```bash
+uv run --locked raw-sensor-catchup progress
+```
+
+It shows the last verified cutoff, active round/target, where you are in the flow,
+and the next command. A UTC-hour text bar covers the last 24 closed hours:
+`#` receipt found inside checkpointed history, `R` receipt outside that history,
+`.` no receipt, `!` invalid receipt metadata, `?` lookup failure. Blank cells are
+outside the requested window. Use `progress --hours 48` for a wider view (max 96).
+
+This is read-only and advisory: two checkpoint GETs, active/command metadata,
+optional active config/inventory, then one receipt GET per displayed hour with up
+to eight concurrent reads. No raw/output LIST, historical chain walk, ownership
+claim or writes. It can run even when the checkout differs from an active round's
+pinned source; it does not authorize dispatch. Receipt bodies can be large, so
+runtime still depends on network latency/size. A missing receipt is not proof that
+no output exists. `status` is the heavier output census; `verify` certifies/publishes
+the round. An operation marker may mean running **or interrupted**; progress never
+claims to know which or recommends automatic takeover.
+
 **Finish any running legacy round before updating its checkout.** Run its old
 `verify` first and retain its `final-verification.json`. Once all old launchers and
 workers have stopped, update the source, run Linux tests, and migrate once:

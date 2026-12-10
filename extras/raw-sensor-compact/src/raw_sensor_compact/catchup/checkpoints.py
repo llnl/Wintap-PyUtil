@@ -6,6 +6,7 @@ import json
 import os
 import signal
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import core as c
@@ -324,6 +325,105 @@ def round_cutoff(previous, explicit=None, *, now=None):
     return cutoff
 
 
+def progress(client, *, hours=24, now=None):
+    """Advisory bounded receipt view: no raw/output LIST, locks, or state writes."""
+    if not 1 <= hours <= 96:
+        raise ValueError("Receipt window must be between 1 and 96 hours")
+    now = now or dt.datetime.now(c.UTC)
+    end = now.astimezone(c.UTC).replace(minute=0, second=0, microsecond=0)
+    checkpoint_doc, _ = latest(client)
+    cutoff = c.hour_value(checkpoint_doc["cutoff_exclusive_utc"])
+    active, _ = read(client, ACTIVE)
+    operation, _ = read(client, OPERATION)
+    manifest = None
+    config = None
+    if active:
+        attempt = active["attempt_id"]
+        config, _ = read(client, round_key(attempt, "config.json"))
+        manifest, _ = read(client, f"{STATE}/attempts/{attempt}/inventory.json")
+
+    def receipt_hour(stamp):
+        tid = stamp.strftime("%Y%m%dT%H")
+        try:
+            receipt, _ = read(client, c.receipt_key({"state_prefix": STATE},
+                                                  {"date": stamp.strftime("%Y%m%d"), "hour": stamp.hour}))
+            if receipt is None:
+                state = "missing"
+            elif (receipt.get("schema") != "catchup-success-v1" or receipt.get("task_id") != tid
+                  or receipt.get("contract_digest") != checkpoint_doc["contract_digest"]
+                  or not receipt.get("results")
+                  or any(r.get("stage") != "complete" or r.get("status") not in {"merged", "empty"}
+                         for r in receipt["results"].values())
+                  or receipt.get("outputs_digest") != c.digest(receipt.get("outputs"))):
+                state = "invalid"
+            else:
+                state = "recorded"
+            return {"hour": stamp.isoformat().replace("+00:00", "Z"), "task_id": tid,
+                    "state": state, "checkpointed": stamp + dt.timedelta(hours=1) <= cutoff,
+                    "attempt_id": receipt.get("attempt_id") if receipt else None}
+        except Exception as exc:
+            return {"hour": stamp.isoformat().replace("+00:00", "Z"), "task_id": tid,
+                    "state": "lookup_error", "checkpointed": stamp + dt.timedelta(hours=1) <= cutoff,
+                    "error": c.safe_text(exc)}
+
+    stamps = [end - dt.timedelta(hours=n) for n in range(hours, 0, -1)]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        rows = list(pool.map(receipt_hour, stamps))
+    active_rows = []
+    outside = False
+    if manifest:
+        ids = {f"{t['date']}T{t['hour']:02d}" for t in manifest["tasks"]}
+        active_rows = [r for r in rows if r["task_id"] in ids]
+        outside = len(active_rows) != len(ids)
+    if operation:
+        step = f"command {operation.get('command', 'unknown')} is active or interrupted"
+        next_action = "Wait if it is running. If interrupted, confirm workers stopped before resume --workers-stopped."
+    elif active and not manifest:
+        step = "preparation incomplete or blocked; no frozen inventory"
+        next_action = "inventory (same pinned source); if blocked, review its reason before any run."
+    elif active and outside:
+        step = "round prepared; receipt window does not cover every task"
+        next_action = "progress --hours 96, or status for a full active-round output check."
+    elif active and any(r["state"] in {"invalid", "lookup_error"} for r in active_rows):
+        step = "active round needs review"
+        next_action = "status; do not dispatch based on this receipt-only view."
+    elif active and all(r["state"] == "recorded" for r in active_rows):
+        step = "all active-round receipts recorded; checkpoint publication pending"
+        next_action = "verify (checks output and publishes completion)."
+    elif active:
+        step = "round prepared; some receipts not yet recorded"
+        next_action = "status; if ready-to-run, run. Missing receipts alone do not prove output is absent."
+    elif cutoff < end:
+        step = "no active round; newly closed hours available"
+        next_action = "prepare"
+    else:
+        step = "caught up; no active round"
+        next_action = "Nothing now. Use prepare after another UTC hour closes."
+    result = {"schema": "catchup-progress-v1", "checkpoint_cutoff": checkpoint_doc["cutoff_exclusive_utc"],
+              "verified_hours": checkpoint_doc["cumulative_hours"], "active_attempt": active.get("attempt_id") if active else None,
+              "active_cutoff": config.get("end_exclusive_utc") if config else None,
+              "step": step, "next_action": next_action, "hours": rows,
+              "assurance": "Advisory receipt metadata only; no output/source validation or completion publication"}
+    lines = [f"WHERE: {step}",
+             f"Verified through {result['checkpoint_cutoff']} (exclusive); {result['verified_hours']} hours.",
+             f"Active round: {result['active_attempt'] or 'none'}" +
+             (f"; target={result['active_cutoff']}" if result["active_cutoff"] else ""),
+             "UTC hour    012345678901234567890123"]
+    days = {}
+    for row in rows:
+        stamp = c.hour_value(row["hour"])
+        bar = days.setdefault(stamp.strftime("%Y-%m-%d"), [" "] * 24)
+        bar[stamp.hour] = {"recorded": "#" if row["checkpointed"] else "R",
+                           "missing": ".", "invalid": "!", "lookup_error": "?"}[row["state"]]
+    lines += [f"{day}  {''.join(bar)}" for day, bar in sorted(days.items())]
+    lines += ["# receipt + checkpoint; R receipt, not checkpointed; . missing; ! invalid; ? lookup failed",
+              f"Receipt window: recorded={sum(r['state'] == 'recorded' for r in rows)}/{len(rows)} "
+              f"missing={sum(r['state'] == 'missing' for r in rows)} "
+              f"issues={sum(r['state'] in {'invalid', 'lookup_error'} for r in rows)}",
+              f"NEXT: {next_action}", "Receipt-only advisory; use status/verify for output checks."]
+    return result, "\n".join(lines)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true")
@@ -344,6 +444,8 @@ def main(argv=None):
         recover = commands.add_parser(name, help="explicit recovery; never automatic expiry")
         recover.add_argument("--workers-stopped", action="store_true", required=True)
     commands.add_parser("history", help="latest completed checkpoint; no historical scan")
+    quick = commands.add_parser("progress", help="fast whereabouts and hourly receipt bar; no raw/output scans")
+    quick.add_argument("--hours", type=int, default=24, help="recent closed UTC hours, 1-96 (default 24)")
     audit = commands.add_parser("audit", help="explicit historical checkpoint/receipt/output audit; never admission for a new round")
     audit.add_argument("--max-rounds", type=int, default=64)
     args = parser.parse_args(argv)
@@ -352,6 +454,12 @@ def main(argv=None):
     try:
         from .cli import checkout
 
+        if args.command == "progress":
+            c.prepare_process_env({"region": "us-east-1"})
+            _, client, _ = c.s3_client({"region": "us-east-1"})
+            result, text = progress(client, hours=args.hours)
+            print(json.dumps(result, indent=2) if args.json else text)
+            return 0
         repo, contract = checkout()
         c.prepare_process_env({"region": "us-east-1"})
         _, client, _ = c.s3_client({"region": "us-east-1"})

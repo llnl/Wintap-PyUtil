@@ -266,3 +266,52 @@ def test_default_cli_complete_round_no_work_or_previous(tmp_path, capsys):
         assert p.latest(s3)[0]["cumulative_hours"] == 333
         assert p.main(["status"]) == 0
     assert "checkpoint published" in capsys.readouterr().out
+
+
+def test_progress_is_read_only_bounded_and_shows_where_next():
+    s3 = ConditionalS3()
+    cfg, _ = anchor(s3)
+    puts = len(s3.puts)
+    s3.gets.clear()
+    result, text = p.progress(s3, hours=3, now=dt.datetime(2026, 12, 9, 17, tzinfo=c.UTC))
+    assert result["next_action"] == "prepare"
+    assert len(result["hours"]) == 3
+    assert len(s3.gets) == 7  # pointer/checkpoint/active/operation + 3 receipts
+    assert not s3.list_calls
+    assert len(s3.puts) == puts
+    assert "UTC hour" in text and "NEXT: prepare" in text
+    assert "14:00" not in text  # scaled day bar, not a long per-hour listing
+
+
+def test_progress_identifies_preparation_and_command_recovery():
+    s3 = ConditionalS3()
+    anchor(s3)
+    with mock.patch.object(p, "identity", return_value="synthetic-owner"):
+        p.acquire(s3, "cp-blocked", None)
+        result, _ = p.progress(s3, hours=1)
+        assert "preparation incomplete" in result["step"]
+        assert "inventory" in result["next_action"]
+        op = p.guard(s3, "run")
+        result, _ = p.progress(s3, hours=1)
+        assert "active or interrupted" in result["step"]
+        assert "Wait" in result["next_action"]
+        p.unguard(s3, op)
+
+
+def test_progress_receipts_not_checkpointed_recommend_verify(tmp_path):
+    s3 = ConditionalS3()
+    cfg, previous = anchor(s3)
+    cfg.update(attempt_id="cp-progress", end_exclusive_utc="2026-12-09T16:00:00Z")
+    s3.seed(source_key("20261209", hour=15), size=10,
+            modified=dt.datetime(2026, 12, 9, 15, tzinfo=c.UTC))
+    with mock.patch.object(c, "compactor_contract", return_value=contract()):
+        doc = p.inventory(cfg, s3, tmp_path, previous)
+    complete(s3, cfg, doc)
+    p.write(s3, p.round_key(cfg["attempt_id"], "config.json"), p.portable(cfg), immutable=True)
+    with mock.patch.object(p, "identity", return_value="synthetic-owner"):
+        p.acquire(s3, cfg["attempt_id"], None)
+    result, text = p.progress(s3, hours=1, now=dt.datetime(2026, 12, 9, 16, tzinfo=c.UTC))
+    assert result["hours"][0]["state"] == "recorded"
+    assert not result["hours"][0]["checkpointed"]
+    assert result["next_action"].startswith("verify")
+    assert "R" in text
