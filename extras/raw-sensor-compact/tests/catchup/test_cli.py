@@ -7,6 +7,7 @@ from unittest import mock
 import pytest
 
 from raw_sensor_compact.catchup import cli, core
+from raw_sensor_compact.catchup.regular import BaselineVerificationError
 
 from .helpers import REPO, config
 
@@ -15,6 +16,31 @@ def git(repo, *args):
     return subprocess.run(
         ["git", "-C", str(repo), *args], check=True, text=True, capture_output=True
     ).stdout.strip()
+
+
+def test_inventory_failure_saves_evidence_and_action(tmp_path, capsys):
+    cfg = config()
+    cfg["end_exclusive_utc"] = "2026-12-10T15:00:00Z"
+    core.write_json(tmp_path / "config.json", cfg)
+    report = {
+        "errors": [{"error": "Existing output outside previous inventory"}],
+        "destination_diagnostics": {"orphan_hours": [{"date": "20261209", "hour": 15}]},
+        "next_action": "Do not delete output. Inspect the listed prefixes.",
+    }
+    with (
+        mock.patch.object(core, "compactor_contract", return_value={}),
+        mock.patch.object(core, "s3_client", return_value=(None, None, None)),
+        mock.patch.object(core, "prepare_process_env"),
+        mock.patch.object(cli, "baseline_path", return_value=tmp_path / "previous.json"),
+        mock.patch.object(core, "inventory_command", side_effect=BaselineVerificationError(report)),
+    ):
+        assert cli.main(["--workdir", str(tmp_path), "inventory"]) == 2
+    saved = list((tmp_path / "diagnostics").glob("inventory-failure-*.json"))
+    assert len(saved) == 1
+    assert json.loads(saved[0].read_text())["evidence"] == report
+    output = capsys.readouterr().err
+    assert "Do not delete output" in output
+    assert str(saved[0]) in output
 
 
 def test_checkout_qualifies_exact_head_branch_and_clean_tracked_tree(tmp_path):

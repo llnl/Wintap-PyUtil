@@ -166,7 +166,10 @@ class VerifyTests(unittest.TestCase):
             + "extra.parquet",
         ):
             self.s3.seed(key)
-            self.assertIn("extra/unknown/orphan", self.census()["errors"][0]["error"])
+            report = self.census()
+            self.assertIn("Existing compacted output", report["errors"][0]["error"])
+            self.assertIn("destination_diagnostics", report)
+            self.assertIn("Do not delete", report["next_action"])
             del self.s3.objects[key]
         key = self.outputs["raw_process"][0]["key"]
         self.s3.objects[key]["Size"] = 9

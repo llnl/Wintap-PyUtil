@@ -26,6 +26,15 @@ SOURCE_FIELDS = (
 MAX_CHAIN = 64
 
 
+class BaselineVerificationError(ValueError):
+    """Carry read-only failure evidence back to the new round's work directory."""
+
+    def __init__(self, report):
+        self.report = report
+        reason = report["errors"][0]["error"]
+        super().__init__("Previous attempt could not be verified. " + reason)
+
+
 def task_id(task):
     return f"{task['date']}T{task['hour']:02d}"
 
@@ -347,9 +356,7 @@ def verified_baseline(cfg, path, client):
 
     report = verify.verify(prior_cfg, work, client, manifest=doc, baseline_check=False)
     if not report["verified"]:
-        raise ValueError(
-            f"preceding attempt fails current receipt/output census: {report['errors']}"
-        )
+        raise BaselineVerificationError(report)
     if doc["attempt_id"] != BOOTSTRAP_ATTEMPT:
         saved_path = work / "final-verification.json"
         if not saved_path.is_file():

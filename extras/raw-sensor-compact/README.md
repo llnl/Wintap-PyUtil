@@ -57,6 +57,14 @@ not a general dataset configurator. It does not enable the separate opt-in hour
 manifest finalization/backfill feature, install bundles, change credentials,
 perform cleanup, or qualify the current source for remote production use.
 
+`GO prepare` means local configuration passed, **not** that S3 is ready. Inventory
+must pass separately before processing. Failed inventory checks save create-only
+reports under `WORK/diagnostics/`, including destination mismatch counts, example
+paths and a safe next action. A previous-inventory mismatch may be later-hour output
+in the shared destination tree; it does not alone establish damaged historical
+output. Never delete output to clear that message. Inspect the paths and their
+receipts/owning attempts before changing the predecessor or requesting a scope fix.
+
 Source follows the sensor raw layout. Network sources are grouped under physical
 `protoPK=tcp` and `protoPK=udp` directories. Destination is flat by hour, with
 network provenance represented by the physical VARCHAR `protoPK` column:

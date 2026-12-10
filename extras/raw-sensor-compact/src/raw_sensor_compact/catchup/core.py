@@ -1586,6 +1586,7 @@ def audit_destination_routes(client, cfg, catalog_families, source_tasks, lister
     root_objects, family_prefixes = lister.list(cfg["bucket"], root, delimiter="/")
     result = {
         "unpartitioned_objects": len(root_objects),
+        "unpartitioned_examples": [o["Key"] for o in root_objects[:5]],
         "unknown_families": [],
         "invalid_routes": [],
         "orphan_hours": [],

@@ -205,8 +205,9 @@ def main(argv=None):
             cfg, work = prepare(args)
             emit(
                 cfg,
-                f"GO prepare: cutoff={cfg['end_exclusive_utc']} attempt={cfg['attempt_id']} "
-                f"commit={cfg['expected_commit']} work={work}; local only, review before inventory",
+                f"GO prepare (local configuration only): cutoff={cfg['end_exclusive_utc']} "
+                f"attempt={cfg['attempt_id']}\ncommit={cfg['expected_commit']} work={work}\n"
+                "S3 has NOT been checked. Next: inventory; do not run until inventory passes.",
                 args.json,
             )
             return 0
@@ -305,5 +306,33 @@ def main(argv=None):
         )
         return 0 if label == "GO" else 2
     except Exception as exc:
-        print(f"NO GO {args.command}: {c.safe_text(exc)}", file=sys.stderr)
+        report = getattr(exc, "report", {})
+        failure = {
+            "schema": "catchup-command-failure-v1",
+            "command": args.command,
+            "error": c.safe_text(exc),
+            "evidence": report,
+            "next_action": report.get(
+                "next_action",
+                "Stop before processing. Review this error and the saved report; "
+                "do not delete output or change frozen configuration to bypass the check.",
+            ),
+        }
+        diagnostic = args.workdir.expanduser() / "diagnostics" / (
+            f"{args.command}-failure-{c.uuid.uuid4().hex[:8]}.json"
+        )
+        # Write only into a valid external workdir; never overwrite prior evidence.
+        try:
+            if "cfg" in locals():
+                c.verify_workdir(args.workdir.expanduser(), cfg)
+                c.write_json(diagnostic, failure, exclusive=True)
+                location = f"Details: {diagnostic}"
+            else:
+                location = "No workdir evidence written: preparation did not complete."
+        except Exception as save_error:
+            location = f"Could not save diagnostics: {c.safe_text(save_error)}"
+        print(
+            f"NO GO {args.command}: {failure['error']}\n"
+            f"Next: {failure['next_action']}\n{location}", file=sys.stderr
+        )
         return 2

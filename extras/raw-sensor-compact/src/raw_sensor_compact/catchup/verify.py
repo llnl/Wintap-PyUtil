@@ -105,6 +105,9 @@ def verify(
         audit = c.audit_destination_routes(
             client, cfg, manifest["catalog"]["families"], tasks, lister
         )
+        report["destination_diagnostics"] = {
+            k: v for k, v in audit.items() if k != "outputs"
+        }
         if any(
             audit[k]
             for k in (
@@ -114,8 +117,41 @@ def verify(
                 "orphan_hours",
             )
         ):
+            cutoff = c.hour_value(manifest["cutoff_exclusive_utc"])
+            later = [
+                row for row in audit["orphan_hours"]
+                if dt.datetime.strptime(
+                    f"{row['date']}T{row['hour']:02d}", "%Y%m%dT%H"
+                ).replace(tzinfo=c.UTC) >= cutoff
+            ]
+            report["destination_diagnostics"]["hours_at_or_after_cutoff"] = later
+            examples = [
+                f"{cfg['destination_root']}/{row['family']}/"
+                f"dayPK={row['date']}/hourPK={row['hour']:02d}/"
+                for row in audit["orphan_hours"][:3]
+            ]
+            examples += audit.get("unpartitioned_examples", [])[:3]
+            examples += [
+                f"{cfg['destination_root']}/{family}/"
+                for family in audit["unknown_families"][:3]
+            ]
+            examples += [str(row) for row in audit["invalid_routes"][:3]]
+            report["next_action"] = (
+                "Do not delete or overwrite output. Inspect the listed S3 prefixes and "
+                "their receipts. Output at/after the previous cutoff may belong to "
+                "later work, not damaged historical output; confirm its owning attempt "
+                "before choosing the correct predecessor or requesting a scope repair. "
+                "Unknown families or malformed paths need separate review."
+            )
             raise ValueError(
-                "fresh destination census contains extra/unknown/orphan routes or hours"
+                "Existing compacted output does not fit the previous inventory: "
+                f"hours/families without a source match={len(audit['orphan_hours'])} "
+                f"(at/after cutoff={len(later)}), "
+                f"unknown families={len(audit['unknown_families'])}, "
+                f"malformed paths={len(audit['invalid_routes'])}, "
+                f"objects at output root={audit['unpartitioned_objects']}. "
+                f"Checked cutoff={manifest['cutoff_exclusive_utc']}. "
+                f"Example paths: {', '.join(examples) or 'see diagnostic report'}"
             )
         for task, tid in zip(tasks, ids, strict=True):
             row = {"task_id": tid, "verified": False}
