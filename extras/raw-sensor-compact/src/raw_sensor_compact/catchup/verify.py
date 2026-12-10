@@ -125,6 +125,23 @@ def verify(
                 ).replace(tzinfo=c.UTC) >= cutoff
             ]
             report["destination_diagnostics"]["hours_at_or_after_cutoff"] = later
+            owners = {}
+            # One bounded read per distinct unexpected hour, not per family.
+            for date, hour in sorted({(r["date"], r["hour"]) for r in audit["orphan_hours"]})[:24]:
+                tid = f"{date}T{hour:02d}"
+                try:
+                    receipt = c.get_optional(
+                        client, cfg["bucket"], c.receipt_key(cfg, {"date": date, "hour": hour})
+                    )
+                    owners[tid] = (
+                        {"attempt_id": receipt.get("attempt_id"),
+                         "implementation_commit": receipt.get("implementation_commit"),
+                         "state": "receipt found; not certified by this review"}
+                        if receipt else {"state": "no receipt found"}
+                    )
+                except Exception as exc:
+                    owners[tid] = {"state": "receipt lookup failed", "error": c.safe_text(exc)}
+            report["destination_diagnostics"]["receipt_owners"] = owners
             examples = [
                 f"{cfg['destination_root']}/{row['family']}/"
                 f"dayPK={row['date']}/hourPK={row['hour']:02d}/"

@@ -41,6 +41,22 @@ def test_inventory_failure_saves_evidence_and_action(tmp_path, capsys):
     output = capsys.readouterr().err
     assert "Do not delete output" in output
     assert str(saved[0]) in output
+    assert saved[0].with_suffix(".txt").is_file()
+
+
+def test_review_existing_failure_is_short_and_local(tmp_path, capsys):
+    failure = {"evidence": {"cutoff_exclusive_utc": "2026-12-09T15:00:00Z",
+        "destination_diagnostics": {"orphan_hours": [
+            {"date": "20261209", "hour": 15, "family": f, "objects": 2}
+            for f in ("pidstat", "raw_process")
+        ]}}}
+    core.write_json(tmp_path / "diagnostics/inventory-failure-test.json", failure)
+    with mock.patch.object(core, "s3_client", side_effect=AssertionError("local review")):
+        assert cli.main(["--workdir", str(tmp_path), "review"]) == 0
+    text = capsys.readouterr().out
+    assert "1 UTC hours, 2 family/hour entries, 4 files" in text
+    assert len(text.splitlines()) < 20
+    assert "not checked in this report" in text
 
 
 def test_checkout_qualifies_exact_head_branch_and_clean_tracked_tree(tmp_path):

@@ -165,6 +165,43 @@ def emit(result, summary, as_json):
     print(json.dumps(result, indent=2) if as_json else summary)
 
 
+def failure_review(failure):
+    """Small operator view of retained evidence; no network calls or certification."""
+    evidence = failure.get("evidence", {})
+    audit = evidence.get("destination_diagnostics", {})
+    groups = {}
+    for row in audit.get("orphan_hours", []):
+        tid = f"{row['date']}T{row['hour']:02d}"
+        group = groups.setdefault(tid, {"families": set(), "files": 0})
+        group["families"].add(row.get("family", "unknown"))
+        group["files"] += row.get("objects", 0)
+    lines = [
+        "STOP: previous inventory check failed; no processing authorized.",
+        f"Previous cutoff: {evidence.get('cutoff_exclusive_utc', 'unknown')}",
+        f"Unmatched output: {len(groups)} UTC hours, "
+        f"{len(audit.get('orphan_hours', []))} family/hour entries, "
+        f"{sum(g['files'] for g in groups.values())} files.",
+        f"Unknown families: {len(audit.get('unknown_families', []))}; "
+        f"malformed paths: {len(audit.get('invalid_routes', []))}; "
+        f"objects at root: {audit.get('unpartitioned_objects', 0)}.",
+        "UTC hour       Families  Files  Receipt owner (claimed, not certified)",
+    ]
+    owners = audit.get("receipt_owners", {})
+    for tid, group in sorted(groups.items())[:10]:
+        owner = owners.get(tid, {})
+        label = owner.get("attempt_id") or owner.get("state", "not checked in this report")
+        lines.append(f"{tid[:8]} {tid[9:]}:00  {len(group['families']):8}  {group['files']:5}  {label}")
+    if len(groups) > 10:
+        lines.append(f"... {len(groups) - 10} more hours in full JSON.")
+    lines.extend([
+        "Meaning: later output can be outside an older inventory without damaging it.",
+        "Next: identify the attempt that wrote these hours and its completed workdir.",
+        "Use that verified predecessor if appropriate; otherwise request scope review.",
+        "Do not delete output, bypass checks, or run compaction to clear this error.",
+    ])
+    return "\n".join(lines)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workdir", type=Path, required=True)
@@ -199,8 +236,18 @@ def main(argv=None):
     commands.add_parser(
         "verify", help="fresh census; create-only final-verification.json"
     )
+    review = commands.add_parser("review", help="summarize a saved failure locally; no S3 calls")
+    review.add_argument("--report", type=Path, help="default: newest inventory failure in WORK/diagnostics")
     args = parser.parse_args(argv)
     try:
+        if args.command == "review":
+            path = args.report or max(
+                (args.workdir.expanduser() / "diagnostics").glob("inventory-failure-*.json"),
+                key=lambda p: p.stat().st_mtime,
+            )
+            failure = json.loads(path.expanduser().read_text())
+            emit(failure, failure_review(failure), args.json)
+            return 0
         if args.command == "prepare":
             cfg, work = prepare(args)
             emit(
@@ -326,7 +373,10 @@ def main(argv=None):
             if "cfg" in locals():
                 c.verify_workdir(args.workdir.expanduser(), cfg)
                 c.write_json(diagnostic, failure, exclusive=True)
-                location = f"Details: {diagnostic}"
+                short = diagnostic.with_suffix(".txt")
+                with short.open("x", encoding="utf-8") as stream:
+                    stream.write(failure_review(failure) + "\n")
+                location = f"Short review: {short}\nFull evidence (optional): {diagnostic}"
             else:
                 location = "No workdir evidence written: preparation did not complete."
         except Exception as save_error:

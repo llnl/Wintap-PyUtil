@@ -64,6 +64,17 @@ paths and a safe next action. A previous-inventory mismatch may be later-hour ou
 in the shared destination tree; it does not alone establish damaged historical
 output. Never delete output to clear that message. Inspect the paths and their
 receipts/owning attempts before changing the predecessor or requesting a scope fix.
+Each failure also saves a short `.txt` review alongside the full JSON. To summarize
+an existing failure without accessing S3, run:
+
+```bash
+uv run --locked raw-sensor-catchup --workdir WORK review
+```
+
+The review groups unmatched families/files by UTC hour. New inventory diagnostics
+also read receipts for up to 24 unmatched hours to report claimed owning attempts;
+these owner labels are guidance, not certification. Old reports without those reads
+say the owner was not checked. At most ten hour rows are printed.
 
 Source follows the sensor raw layout. Network sources are grouped under physical
 `protoPK=tcp` and `protoPK=udp` directories. Destination is flat by hour, with
