@@ -10,6 +10,53 @@ feature verification for exact scope and retained evidence.
 
 ## Fixed layout and invocation
 
+### Human-driven catch-up rounds
+
+From `extras/raw-sensor-compact/`, use the source-installed entry point. Each
+command is a separate human gate; nothing schedules or automatically starts the
+next batch. Keep each round's work directory outside the checkout and spill tree.
+
+```bash
+uv run --locked raw-sensor-catchup --workdir WORK prepare \
+  --previous-workdir PREVIOUS --prior-config OLD_CONFIG --latest-complete
+uv run --locked raw-sensor-catchup --workdir WORK inventory
+uv run --locked raw-sensor-catchup --workdir WORK run --max-hours 24
+uv run --locked raw-sensor-catchup --workdir WORK status
+uv run --locked raw-sensor-catchup --workdir WORK verify
+```
+
+`--prior-config` is needed only when the preceding round's exact configuration
+is not `PREVIOUS/config.json`. Preparation preserves that configuration and its
+fingerprint, pins the **actual clean tracked checkout HEAD** on
+`feature/raw-sensor-compaction-revisited`, and freezes the latest UTC hour that
+ended at least five minutes ago (or an explicit `--cutoff`). Commit/review source
+changes before preparation; untracked unrelated files do not disqualify HEAD.
+`preparation.json` remembers the preceding work directory without changing the
+operational configuration schema or fingerprint fields.
+
+Inventory authenticates the immutable remote manifest chain back to the exact
+accepted December 9 15 UTC bootstrap and verifies preceding receipts/output
+identities before listing only the new raw interval. Older f82/v6/v7 receipts
+retain their exact compatibility rules; subsequent round receipts retain explicit
+attempt/commit metadata bound to authenticated predecessor manifests. Arbitrary
+receipt hashes or code pins are not new trust anchors. The chain is capped at 64
+manifests; preserve state for review at that bound.
+
+Default output is a concise GO/NO GO summary; put `--json` before the command for
+full evidence. `run` defaults to up to 24 fresh hours and processes one bounded four-worker batch, with unchanged
+resource/admission ceilings, retained raw input, no overwrite and no whole-COPY
+replay. It returns exit 2 for failed or incomplete rounds (including successful
+batches with deferred hours); inspect `status` before choosing another batch.
+`status` is a fresh read-only receipt/output census, not an assertion based on
+old local logs. `verify` additionally creates `final-verification.json`
+exclusively; preserve existing evidence before another verification. Inventory,
+receipts and per-run reports remain in their existing local/S3 state locations.
+
+This launcher is scoped to the already approved canonical dataset/profile/region,
+not a general dataset configurator. It does not enable the separate opt-in hour
+manifest finalization/backfill feature, install bundles, change credentials,
+perform cleanup, or qualify the current source for remote production use.
+
 Source follows the sensor raw layout. Network sources are grouped under physical
 `protoPK=tcp` and `protoPK=udp` directories. Destination is flat by hour, with
 network provenance represented by the physical VARCHAR `protoPK` column:

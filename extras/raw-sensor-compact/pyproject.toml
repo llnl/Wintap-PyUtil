@@ -12,6 +12,7 @@ dependencies = ["duckdb==2.0.0", "boto3>=1.40,<2"]
 
 [project.scripts]
 raw-sensor-compact = "raw_sensor_compact.cli:main"
+raw-sensor-catchup = "raw_sensor_compact.catchup.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8,<10", "ruff>=0.14,<1"]

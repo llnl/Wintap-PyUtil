@@ -1,0 +1,30 @@
+{
+  "bucket": "unit-test-bucket",
+  "region": "us-east-1",
+  "raw_root": "acme/acme5/20261125/raw_sensor",
+  "destination_root": "acme/acme5/20261125/compacted",
+  "first_date": "2026-11-25",
+  "end_exclusive_utc": "2026-12-09T05:00:00Z",
+  "repo": "unused-test-path",
+  "spill_directory": "/var/tmp/catchup-spill",
+  "expected_commit": "8e8bcfaf0e413288cf268ae9cd2b272c9829f2e0",
+  "expected_branch": "feature/raw-sensor-compaction-revisited",
+  "profile": "default",
+  "attempt_id": "regular-synthetic-test",
+  "state_prefix": "__temporary__/raw-sensor-catchup/state/acme5-20261125",
+  "results_prefix": "__temporary__/raw-sensor-catchup/results/FILL_NEW_ATTEMPT",
+  "quiet_buffer_hours": 0,
+  "limits": {
+    "inventory_objects": 2000000,
+    "inventory_pages": 10000,
+    "inventory_seconds": 900,
+    "tuning_hours_per_cohort": 8,
+    "tuning_total_seconds": 10800,
+    "catchup_total_seconds": 3600,
+    "max_files_per_hour": 40000,
+    "max_bytes_per_hour": 42949672960,
+    "max_output_bytes_per_hour": 171798691840,
+    "max_output_files_per_hour": 8192,
+    "max_requests_per_hour": 320512
+  }
+}
