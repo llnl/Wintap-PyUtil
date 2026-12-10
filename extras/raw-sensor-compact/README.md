@@ -39,8 +39,15 @@ uv run --locked raw-sensor-catchup verify
 ```
 
 Preparation finds the latest **completed checkpoint**, claims the dataset, freezes
-the cutoff and inventories only new hours. GO prepare is now remote admission:
-next is run, not a separate required inventory command. Run remains one manual
+the cutoff and inventories only new hours.
+The default interval is `[last checkpoint cutoff, floor(current UTC time, hour))`;
+`prepare` alone is sufficient (`--latest-complete` remains an optional alias).
+There is no five-minute delay. At 17:02 UTC the cutoff is 17:00, including the
+16:00–17:00 hour but excluding the current open hour. Source files modified after
+the frozen cutoff still block admission; the clock boundary does not prove uploads
+are settled. Explicit `--cutoff` may select an earlier closed boundary.
+GO prepare is now remote admission: next is run, not a separate required inventory
+command. Run remains one manual
 four-worker batch (up to 24 fresh hours); repeat manually after status review.
 Verification checks only the active interval, publishes immutable evidence and a
 completion checkpoint, conditionally advances latest, then releases ownership.

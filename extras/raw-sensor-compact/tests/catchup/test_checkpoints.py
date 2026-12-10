@@ -13,6 +13,21 @@ from raw_sensor_compact.catchup import verify
 from .helpers import FakeS3, config, source_key
 
 
+@pytest.mark.parametrize("minute", [0, 1, 4, 5, 59])
+def test_default_cutoff_is_current_hour_boundary_without_quiet_buffer(minute):
+    now = dt.datetime(2026, 12, 10, 17, minute, tzinfo=c.UTC)
+    assert p.round_cutoff("2026-12-10T15:00:00Z", now=now) == "2026-12-10T17:00:00Z"
+
+
+def test_cutoff_rollover_and_empty_or_open_interval():
+    now = dt.datetime(2026, 12, 11, 0, 1, tzinfo=c.UTC)
+    assert p.round_cutoff("2026-12-10T23:00:00Z", now=now) == "2026-12-11T00:00:00Z"
+    with pytest.raises(ValueError, match="Already caught up"):
+        p.round_cutoff("2026-12-11T00:00:00Z", now=now)
+    with pytest.raises(ValueError, match="current open"):
+        p.round_cutoff("2026-12-10T23:00:00Z", "2026-12-11T01:00:00Z", now=now)
+
+
 class ConditionalS3(FakeS3):
     def __init__(self):
         super().__init__()

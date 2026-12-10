@@ -312,12 +312,24 @@ def summary(doc, command):
             "Next: run; separate manual gate. S3 holds canonical state.")
 
 
+def round_cutoff(previous, explicit=None, *, now=None):
+    """Half-open new interval ends at the current UTC hour boundary by default."""
+    now = now or dt.datetime.now(c.UTC)
+    boundary = now.astimezone(c.UTC).replace(minute=0, second=0, microsecond=0)
+    cutoff = explicit or boundary.strftime("%Y-%m-%dT%H:00:00Z")
+    if c.hour_value(cutoff) > boundary:
+        raise ValueError("Cutoff must not include the current open UTC hour")
+    if c.hour_value(cutoff) <= c.hour_value(previous):
+        raise ValueError(f"Already caught up through {previous}; no newly closed UTC hours")
+    return cutoff
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true")
     commands = parser.add_subparsers(dest="command", required=True)
     prep = commands.add_parser("prepare", help="discover latest checkpoint, claim round and inventory new hours")
-    cut = prep.add_mutually_exclusive_group(required=True)
+    cut = prep.add_mutually_exclusive_group()
     cut.add_argument("--latest-complete", action="store_true")
     cut.add_argument("--cutoff")
     run = commands.add_parser("run", help="one manual batch, up to 24 new hours")
@@ -427,9 +439,7 @@ def main(argv=None):
             if args.command == "prepare":
                 predecessor, previous_etag = latest(client)
                 now = dt.datetime.now(c.UTC)
-                cutoff = args.cutoff or (now - dt.timedelta(minutes=5)).replace(minute=0, second=0, microsecond=0).strftime("%Y-%m-%dT%H:00:00Z")
-                if not c.hour_value(predecessor["cutoff_exclusive_utc"]) < c.hour_value(cutoff) <= now - dt.timedelta(minutes=5):
-                    raise ValueError("No newly closed interval; cutoff must advance and be at least five minutes old")
+                cutoff = round_cutoff(predecessor["cutoff_exclusive_utc"], args.cutoff, now=now)
                 previous_config, _ = read(client, round_key(predecessor["attempt_id"], "config.json"))
                 if not previous_config:
                     raise RuntimeError("Previous checkpoint config is missing; stop for review")
