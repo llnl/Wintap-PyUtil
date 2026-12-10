@@ -26,6 +26,8 @@ def secret_sql(region, profile=None):
     options = ["TYPE S3", "PROVIDER CREDENTIAL_CHAIN", f"REGION {literal(region)}"]
     if profile:
         options += ["CHAIN 'config'", f"PROFILE {literal(profile)}"]
+    else:
+        options += ["CHAIN 'instance'"]
     return "CREATE OR REPLACE SECRET compact_db_s3 (" + ", ".join(options) + ");"
 
 
@@ -62,7 +64,8 @@ def build_catalog(output, source_root, *, region="us-east-1", profile=None, fami
                     continue
                 con.execute(
                     f'CREATE VIEW "{family}" AS SELECT * FROM read_parquet('
-                    f"{literal(pattern)}, hive_partitioning = false)"
+                    f"{literal(pattern)}, hive_partitioning = true, "
+                    "hive_types = {'dayPK': VARCHAR, 'hourPK': VARCHAR})"
                 )
                 created.append(family)
             if not created:

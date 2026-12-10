@@ -25,12 +25,18 @@ printed publication command targeting
 `s3://axon-aegis-transfer/databases/acme5-raw-compacted.duckdb`.
 Optional `--source-root`, `--output`, `--database-uri`, `--region`, and `--profile`
 override these. `--profile default` explicitly selects shared-file credentials;
-otherwise the builder uses DuckDB's credential chain.
+otherwise the builder explicitly uses EC2 instance-role credentials (`CHAIN
+'instance'`), without access keys in SQL. On EC2, do not pass `--profile default`
+unless you intentionally want shared-file credentials instead of the instance role.
 
 The command creates one view per available known top-level compacted family,
 reports absent families, and refuses existing local output or an empty catalog.
 It performs file discovery/schema binding, not row scans or compaction verification.
-Stored partition columns are read with `hive_partitioning=false`. No tables or
+Hive partition discovery is enabled for file pruning on `dayPK`/`hourPK`, explicitly
+typed as VARCHAR to match the stored compacted contract and retain leading zeros.
+Physical partition values must agree with the directory layout. The network
+`protoPK` remains a physical column because compacted network files are flat.
+No tables or
 credentials are embedded; build secrets are session-scoped. The file is checkpointed
 and closed before local publication. No S3 writes, catch-up claims, or changes to
 raw/compacted data are made. Upload is a separate printed `aws s3 cp` command:
@@ -41,7 +47,7 @@ Readers initialize their own credentials before attaching:
 
 ```sql
 CREATE OR REPLACE SECRET compact_db_s3 (
-    TYPE S3, PROVIDER CREDENTIAL_CHAIN, REGION 'us-east-1'
+    TYPE S3, PROVIDER CREDENTIAL_CHAIN, CHAIN 'instance', REGION 'us-east-1'
 );
 ATTACH 's3://axon-aegis-transfer/databases/acme5-raw-compacted.duckdb'
     AS raw (READ_ONLY);
