@@ -12,6 +12,68 @@ feature verification for exact scope and retained evidence.
 
 ### Human-driven catch-up rounds
 
+#### S3 checkpoint workflow (new default)
+
+**Finish any running legacy round before updating its checkout.** Run its old
+`verify` first and retain its `final-verification.json`. Once all old launchers and
+workers have stopped, update the source, run Linux tests, and migrate once:
+
+```bash
+uv run --locked pytest -q
+uv run --locked raw-sensor-catchup migrate \
+  --from-workdir /path/to/completed/round --workers-stopped
+```
+
+Migration requires the completed round's config, inventory and saved successful
+final verification; it rechecks the legacy evidence once before publishing an
+anchor. It must not run alongside any legacy launcher, which does not participate
+in the new ownership protocol. Do not seed from a stale or incomplete round.
+
+After migration, no WORK or PREVIOUS variables:
+
+```bash
+uv run --locked raw-sensor-catchup prepare --latest-complete
+uv run --locked raw-sensor-catchup run
+uv run --locked raw-sensor-catchup status
+uv run --locked raw-sensor-catchup verify
+```
+
+Preparation finds the latest **completed checkpoint**, claims the dataset, freezes
+the cutoff and inventories only new hours. GO prepare is now remote admission:
+next is run, not a separate required inventory command. Run remains one manual
+four-worker batch (up to 24 fresh hours); repeat manually after status review.
+Verification checks only the active interval, publishes immutable evidence and a
+completion checkpoint, conditionally advances latest, then releases ownership.
+`history` shows the latest checkpoint. `audit --max-rounds 64` explicitly checks
+historical checkpoints/receipts/output; ordinary continuation never walks history.
+
+Canonical state is under the existing S3 state prefix's `checkpoints-v1/`:
+`latest-complete.json`, `active.json`, `operation.json`, and
+`rounds/<attempt>/{config,final-verification,complete}.json`, with round diagnostics
+and summaries. New-hour inventories and immutable receipts retain their existing
+attempt/shared locations. Local cache is `~/.local/state/raw-sensor-catchup/`;
+spill/cache paths are not persisted in portable config identity. A cache can be
+rebuilt on another host; it is not the predecessor authority.
+
+Historical certification is trusted at checkpoint publication; ordinary rounds
+do **not** detect later mutation of older certified output. Preserve raw/certified
+output immutability, schema/value/NULL/multiplicity rules and no-overwrite. New
+interval output without acceptable receipts still blocks. Root/family route probes
+are shallow; historical hour objects are not re-listed. IAM-authorized writers to
+checkpoint/latest objects are trusted; hashes are integrity bindings, not signatures.
+
+Claims do not expire automatically. Another host fails fast; one command guard
+also prevents simultaneous commands on the same host. Interrupted command/host:
+first stop **all** old workers, then explicitly use
+`resume --workers-stopped` (adopt/reconstruct active round) or
+`release --workers-stopped` (discard ownership only; retain output/evidence).
+Never use these flags merely because a timeout elapsed. There is no automatic
+takeover, deletion, whole-COPY replay, scheduler or strong storage fencing against
+an old process after an incorrect human takeover. Do not update source during a
+round; source commit remains pinned. Resume with the round's pinned source.
+
+#### Legacy explicit-workdir workflow
+
 From `extras/raw-sensor-compact/`, use the source-installed entry point. Each
 command is a separate human gate; nothing schedules or automatically starts the
 next batch. Keep each round's work directory outside the checkout and spill tree.

@@ -203,6 +203,11 @@ def failure_review(failure):
 
 
 def main(argv=None):
+    arguments = sys.argv[1:] if argv is None else argv
+    if "--workdir" not in arguments and not any(a.startswith("--workdir=") for a in arguments):
+        from . import checkpoints
+
+        return checkpoints.main(arguments)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workdir", type=Path, required=True)
     parser.add_argument(

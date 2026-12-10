@@ -46,7 +46,8 @@ def family_rows(record, source, outputs):
 
 
 def verify(
-    cfg, workdir, client, *, manifest=None, baseline_check=True, allow_pending=False
+    cfg, workdir, client, *, manifest=None, baseline_check=True, allow_pending=False,
+    destination_interval=None,
 ):
     report = {
         "schema": "catchup-final-verification-v1",
@@ -76,6 +77,7 @@ def verify(
 
         report["source_identity_digest"] = c.digest(regular.sources(manifest))
         baseline = manifest.get("regular_baseline")
+        checkpoint = manifest.get("checkpoint_baseline")
         if baseline and baseline_check and not allow_pending:
             regular.assert_finished(cfg, client)
         receipt_catalog = manifest["catalog"]
@@ -83,6 +85,7 @@ def verify(
         if (
             baseline_check
             and not baseline
+            and not checkpoint
             and (
                 reuse.get("origin_attempt") != c.V7_ATTEMPT
                 or reuse.get("origin_manifest_digest") != c.REVIEWED_V7_MANIFEST_DIGEST
@@ -103,7 +106,11 @@ def verify(
             )
         lister = c.bounded_destination_lister(client, cfg)
         audit = c.audit_destination_routes(
-            client, cfg, manifest["catalog"]["families"], tasks, lister
+            client, cfg, manifest["catalog"]["families"], tasks, lister,
+            interval=destination_interval or (
+                (checkpoint["cutoff_exclusive_utc"], manifest["cutoff_exclusive_utc"])
+                if checkpoint else None
+            ),
         )
         report["destination_diagnostics"] = {
             k: v for k, v in audit.items() if k != "outputs"
@@ -185,9 +192,9 @@ def verify(
                 if allow_pending and receipt is None and not any(outputs.values()):
                     start = dt.datetime.strptime(tid, "%Y%m%dT%H").replace(tzinfo=c.UTC)
                     if (
-                        not baseline
-                        or tid in baseline["task_ids"]
-                        or not c.hour_value(baseline["cutoff_exclusive_utc"])
+                        not (baseline or checkpoint)
+                        or (baseline and tid in baseline["task_ids"])
+                        or not c.hour_value((baseline or checkpoint)["cutoff_exclusive_utc"])
                         <= start
                         < c.hour_value(manifest["cutoff_exclusive_utc"])
                         or task.get("state") != "pending"
@@ -272,6 +279,7 @@ def verify(
         elif (
             baseline_check
             and not baseline
+            and not checkpoint
             and (len(inherited) != 322 or report["inherited_totals"] != BASELINE_TOTALS)
         ):
             report["errors"].append(

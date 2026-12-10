@@ -1580,7 +1580,7 @@ def inspect_destinations(
     return manifest
 
 
-def audit_destination_routes(client, cfg, catalog_families, source_tasks, lister):
+def audit_destination_routes(client, cfg, catalog_families, source_tasks, lister, *, interval=None):
     """Build one bounded snapshot of existing output routes and shard identities."""
     root = cfg["destination_root"].rstrip("/") + "/"
     root_objects, family_prefixes = lister.list(cfg["bucket"], root, delimiter="/")
@@ -1603,9 +1603,17 @@ def audit_destination_routes(client, cfg, catalog_families, source_tasks, lister
         if family not in known:
             result["unknown_families"].append(family)
             continue
-        day_objects, day_prefixes = lister.list(
-            cfg["bucket"], family_prefix, delimiter="/"
-        )
+        if interval:
+            start, end = map(hour_value, interval)
+            day_objects = []
+            day_prefixes = [
+                f"{family_prefix}dayPK={start.date() + dt.timedelta(days=n):%Y%m%d}/"
+                for n in range((end.date() - start.date()).days + 1)
+            ]
+        else:
+            day_objects, day_prefixes = lister.list(
+                cfg["bucket"], family_prefix, delimiter="/"
+            )
         result["destination_route_count"] += len(day_objects) + len(day_prefixes)
         if day_objects:
             result["invalid_routes"].append(
@@ -1641,6 +1649,10 @@ def audit_destination_routes(client, cfg, catalog_families, source_tasks, lister
                     )
                     continue
                 hour = int(hour_marker[7:])
+                if interval:
+                    timestamp = dt.datetime.strptime(f"{day}T{hour:02d}", "%Y%m%dT%H").replace(tzinfo=UTC)
+                    if not start <= timestamp < end:
+                        continue
                 objects, nested = lister.list(cfg["bucket"], hour_prefix, delimiter="/")
                 result["destination_route_count"] += len(objects) + len(nested)
                 if (
@@ -1825,6 +1837,9 @@ def estimated_catchup(manifest, cohort_markers):
 def inventory_fingerprint(cfg):
     # Bind operational inventory state to the accepted source pin, attempt,
     # scope, cutoff, and limits.
+    if cfg["attempt_id"].startswith("cp-"):
+        # Checkpoint configs are portable; machine-local scratch is not identity.
+        cfg = {k: v for k, v in cfg.items() if k not in {"repo", "spill_directory"}}
     return digest(cfg)
 
 
@@ -2547,6 +2562,10 @@ def load_manifest(cfg, localdir, client):
         from . import regular
 
         regular.validate_chain(manifest, cfg, client)
+    if manifest.get("checkpoint_baseline"):
+        from . import checkpoints
+
+        checkpoints.validate_manifest(cfg, client, manifest)
     for name in ("tune4", "tune8"):
         run_key = f"{attempt_state_prefix(cfg)}/runs/{name}/started.json"
         if get_optional(client, cfg["bucket"], run_key) is not None:

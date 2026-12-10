@@ -1,0 +1,253 @@
+import copy
+import datetime as dt
+import hashlib
+import io
+from unittest import mock
+
+import pytest
+
+from raw_sensor_compact.catchup import checkpoints as p
+from raw_sensor_compact.catchup import core as c
+from raw_sensor_compact.catchup import verify
+
+from .helpers import FakeS3, config, source_key
+
+
+class ConditionalS3(FakeS3):
+    def __init__(self):
+        super().__init__()
+        self.list_calls = []
+        self.gets = []
+
+    def get_object(self, **kw):
+        self.gets.append(kw["Key"])
+        response = super().get_object(**kw)
+        body = response["Body"].read()
+        return {"Body": io.BytesIO(body), "ETag": '"' + hashlib.sha256(body).hexdigest() + '"'}
+
+    def put_object(self, **kw):
+        if kw.get("IfMatch"):
+            assert self.get_object(Bucket=kw["Bucket"], Key=kw["Key"])["ETag"] == kw["IfMatch"], "precondition failed"
+        return super().put_object(**kw)
+
+    def delete_object(self, **kw):
+        assert self.get_object(Bucket=kw["Bucket"], Key=kw["Key"])["ETag"] == kw["IfMatch"], "precondition failed"
+        del self.objects[kw["Key"]]
+
+
+def contract():
+    from raw_sensor_compact.contracts import CONTRACT_DIGEST, CONTRACT_ID, FAMILIES
+
+    return {"commit": "a" * 40, "branch": c.PINNED_BRANCH, "contract_id": CONTRACT_ID,
+            "contract_digest": CONTRACT_DIGEST, "families": sorted(FAMILIES)}
+
+
+def report(cfg, hours=1):
+    return {"verified": True, "errors": [], "attempt_id": cfg["attempt_id"],
+            "cutoff_exclusive_utc": cfg["end_exclusive_utc"], "verified_tasks": hours,
+            "task_count": hours, "manifest_digest": "synthetic", "inventory_digest": "synthetic",
+            "totals": dict(zip(verify.FIELDS, (2, 20, 1, 10, 3, 3), strict=True))}
+
+
+def anchor(s3):
+    cfg = config()
+    cfg.update(bucket=p.BUCKET, attempt_id="cp-anchor", expected_commit="a" * 40, end_exclusive_utc="2026-12-09T15:00:00Z")
+    doc = p.publish(s3, cfg, report(cfg, 332), None, None, migration=True)
+    p.write(s3, p.round_key(cfg["attempt_id"], "config.json"), p.portable(cfg), immutable=True)
+    return cfg, doc
+
+
+def test_pointer_is_constant_size_and_checks_scope_digest():
+    s3 = ConditionalS3()
+    cfg, doc = anchor(s3)
+    s3.gets.clear()
+    assert p.latest(s3)[0] == doc
+    assert s3.gets == [p.LATEST, p.round_key(cfg["attempt_id"], "complete.json")]
+    bad = copy.deepcopy(doc)
+    bad["cumulative_totals"]["source_rows"] += 1
+    with pytest.raises(RuntimeError, match="identity"):
+        p.check_checkpoint(bad)
+    bad = p.signed({k: v for k, v in doc.items() if k != "checkpoint_digest"} | {"scope": {}})
+    with pytest.raises(RuntimeError, match="scope"):
+        p.check_checkpoint(bad)
+
+
+def test_two_hosts_and_two_commands_fail_before_dispatch():
+    s3 = ConditionalS3()
+    with mock.patch.object(p, "identity", return_value="owner-a"):
+        p.acquire(s3, "cp-round", None)
+        op = p.guard(s3, "run")
+        with pytest.raises(RuntimeError, match="Another command"):
+            p.guard(s3, "run")
+        with mock.patch.object(p, "identity", return_value="owner-b"):
+            with pytest.raises(RuntimeError, match="Another host"):
+                p.guard(s3, "run")
+            with pytest.raises(RuntimeError, match="Another round"):
+                p.acquire(s3, "cp-other", None)
+        p.unguard(s3, op)
+        assert p.owned(s3)[0]["attempt_id"] == "cp-round"
+
+
+def test_conditional_updates_do_not_regress_and_publication_retry_is_idempotent():
+    s3 = ConditionalS3()
+    cfg, previous = anchor(s3)
+    _, etag = p.latest(s3)
+    cfg = {**cfg, "attempt_id": "cp-one", "end_exclusive_utc": "2026-12-09T16:00:00Z"}
+    result = report(cfg)
+    doc = p.publish(s3, cfg, result, previous, etag)
+    assert p.publish(s3, cfg, result, previous, etag) == doc
+    assert doc["cumulative_hours"] == 333
+    with pytest.raises(RuntimeError, match="Latest checkpoint changed"):
+        p.publish(s3, {**cfg, "attempt_id": "cp-stale"},
+                  {**result, "attempt_id": "cp-stale"}, previous, etag)
+    with pytest.raises(RuntimeError, match="conflicting immutable"):
+        p.write(s3, p.round_key(cfg["attempt_id"], "complete.json"), {}, immutable=True)
+
+
+def complete(s3, cfg, doc):
+    for task in doc["tasks"]:
+        outputs = {f: [] for f in doc["catalog"]["families"]}
+        records = []
+        for family, source in task["families"].items():
+            key = c.task_output_prefix(task, family) + "synthetic.parquet"
+            s3.seed(key, size=10)
+            item = s3.objects[key]
+            outputs[family] = [{"key": key, "size": 10, "etag": item["ETag"],
+                "last_modified": item["LastModified"].isoformat().replace("+00:00", "Z")}]
+            records.append({"family": family, "dayPK": task["date"], "hourPK": f"{task['hour']:02d}",
+                "status": "merged", "stage": "complete", "credential_source": "profile:default",
+                "contract_id": doc["catalog"]["contract_id"], "contract_digest": doc["catalog"]["contract_digest"],
+                "source_files": source["files"], "source_bytes": source["bytes"],
+                "output_files": 1, "output_bytes": 10, "source_rows": 3, "output_rows": 3})
+        c.write_receipt(s3, cfg, doc["catalog"], task, records, outputs, "synthetic")
+
+
+def test_two_rounds_only_new_source_output_and_no_chain_walk(tmp_path):
+    s3 = ConditionalS3()
+    cfg, previous = anchor(s3)
+    # Many old destination paths: must not visit their hour prefixes.
+    for day in range(1, 9):
+        s3.seed(f"{cfg['destination_root']}/raw_process/dayPK=202612{day:02d}/hourPK=00/old.parquet")
+    with mock.patch.object(c, "compactor_contract", return_value=contract()):
+        for hour in (15, 16):
+            _, etag = p.latest(s3)
+            cfg = {**cfg, "attempt_id": f"cp-round-{hour}", "end_exclusive_utc": f"2026-12-09T{hour+1:02d}:00:00Z"}
+            s3.seed(source_key("20261209", hour=hour), size=10,
+                    modified=dt.datetime(2026, 12, 9, hour, tzinfo=c.UTC))
+            s3.list_calls.clear()
+            work = tmp_path / str(hour)
+            doc = p.inventory(cfg, s3, work, previous)
+            assert len(doc["tasks"]) == 1
+            complete(s3, cfg, doc)
+            census = verify.verify(cfg, work, s3)
+            assert census["verified"], census["errors"]
+            previous = p.publish(s3, cfg, census, previous, etag)
+            listed = [x["Prefix"] for x in s3.list_calls]
+            assert not any("dayPK=20261201" in x for x in listed)
+            assert not any(f"hourPK={h:02d}/" in x for x in listed for h in range(hour))
+            assert not any("checkpoints-v1/rounds/cp-anchor" in x for x in listed)
+    assert previous["cumulative_hours"] == 334
+
+
+def test_new_interval_partial_output_is_blocked_and_retained(tmp_path):
+    s3 = ConditionalS3()
+    cfg, previous = anchor(s3)
+    cfg.update(attempt_id="cp-partial", end_exclusive_utc="2026-12-09T16:00:00Z")
+    s3.seed(source_key("20261209", hour=15), size=10,
+            modified=dt.datetime(2026, 12, 9, 15, tzinfo=c.UTC))
+    key = f"{cfg['destination_root']}/raw_process/dayPK=20261209/hourPK=15/partial.parquet"
+    s3.seed(key)
+    with mock.patch.object(c, "compactor_contract", return_value=contract()):
+        with pytest.raises(RuntimeError, match="blocked"):
+            p.inventory(cfg, s3, tmp_path, previous)
+    assert key in s3.objects
+    assert (tmp_path / "inventory-blocked.json").exists()
+
+
+def test_cache_rebuild_is_portable_and_does_not_need_previous_local_directory(tmp_path):
+    s3 = ConditionalS3()
+    cfg, previous = anchor(s3)
+    cfg.update(attempt_id="cp-cache", end_exclusive_utc="2026-12-09T16:00:00Z")
+    cfg["repo"] = "/synthetic/old-machine"
+    p.write(s3, p.round_key(cfg["attempt_id"], "config.json"), p.portable(cfg), immutable=True)
+    active = {"attempt_id": cfg["attempt_id"]}
+    with mock.patch.object(p, "LOCAL", tmp_path), mock.patch.object(c, "compactor_contract", return_value=contract()):
+        rebuilt, work = p.cache(s3, active, config()["repo"])
+    assert c.inventory_fingerprint(rebuilt) == c.inventory_fingerprint(cfg)
+    assert work.is_dir()
+    assert rebuilt["repo"] != cfg["repo"]
+
+
+def test_recovery_requires_explicit_stopped_workers_flag():
+    with pytest.raises(SystemExit):
+        p.main(["resume"])
+    with pytest.raises(SystemExit):
+        p.main(["release"])
+
+
+def test_publication_crash_before_latest_is_resumable():
+    s3 = ConditionalS3()
+    cfg, previous = anchor(s3)
+    _, etag = p.latest(s3)
+    cfg.update(attempt_id="cp-crash", end_exclusive_utc="2026-12-09T16:00:00Z")
+    original = s3.put_object
+
+    def fail_pointer(**kwargs):
+        if kwargs["Key"] == p.LATEST:
+            raise OSError("simulated publication interruption")
+        return original(**kwargs)
+
+    with mock.patch.object(s3, "put_object", side_effect=fail_pointer):
+        with pytest.raises(OSError):
+            p.publish(s3, cfg, report(cfg), previous, etag)
+    assert p.latest(s3)[0] == previous
+    assert p.read(s3, p.round_key(cfg["attempt_id"], "complete.json"))[0]
+    finished = p.publish(s3, cfg, report(cfg), previous, etag)
+    assert p.latest(s3)[0] == finished
+
+
+def test_explicit_resume_adopts_round_and_clears_crashed_guard(tmp_path, capsys):
+    s3 = ConditionalS3()
+    with mock.patch.object(p, "identity", return_value="old-owner"):
+        p.acquire(s3, "cp-interrupted", None)
+        p.guard(s3, "run")
+    with (
+        mock.patch("raw_sensor_compact.catchup.cli.checkout", return_value=(tmp_path, contract())),
+        mock.patch.object(c, "prepare_process_env"),
+        mock.patch.object(c, "s3_client", return_value=(None, s3, None)),
+        mock.patch.object(p, "identity", return_value="new-owner"),
+    ):
+        assert p.main(["resume", "--workers-stopped"]) == 0
+        assert p.owned(s3)[0]["owner"] == "new-owner"
+    assert p.read(s3, p.OPERATION)[0] is None
+    assert "adopted" in capsys.readouterr().out
+
+
+def test_default_cli_complete_round_no_work_or_previous(tmp_path, capsys):
+    s3 = ConditionalS3()
+    cfg, previous = anchor(s3)
+    s3.seed(source_key("20261209", hour=15), size=10,
+            modified=dt.datetime(2026, 12, 9, 15, tzinfo=c.UTC))
+    with (
+        mock.patch("raw_sensor_compact.catchup.cli.checkout", return_value=(config()["repo"], contract())),
+        mock.patch.object(c, "compactor_contract", return_value=contract()),
+        mock.patch.object(c, "prepare_process_env"),
+        mock.patch.object(c, "s3_client", return_value=(None, s3, None)),
+        mock.patch.object(p, "LOCAL", tmp_path),
+        mock.patch.object(p, "identity", return_value="synthetic-owner"),
+    ):
+        assert p.main(["prepare", "--cutoff", "2026-12-09T16:00:00Z"]) == 0
+        assert p.main(["prepare", "--cutoff", "2026-12-09T16:00:00Z"]) == 2
+        assert p.main(["status"]) == 0
+        active, _ = p.owned(s3)
+        config_doc, _ = p.read(s3, p.round_key(active["attempt_id"], "config.json"))
+        cfg = p.hydrate(config_doc, config()["repo"])
+        manifest, _ = p.read(s3, f"{p.STATE}/attempts/{active['attempt_id']}/inventory.json")
+        complete(s3, cfg, manifest)
+        assert p.main(["status"]) == 0
+        assert p.main(["verify"]) == 0
+        assert p.read(s3, p.ACTIVE)[0] is None
+        assert p.read(s3, p.OPERATION)[0] is None
+        assert p.latest(s3)[0]["cumulative_hours"] == 333
+        assert p.main(["status"]) == 0
+    assert "checkpoint published" in capsys.readouterr().out

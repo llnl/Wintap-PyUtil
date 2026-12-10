@@ -1,0 +1,508 @@
+"""S3-authoritative manual rounds: immediate checkpoints and non-expiring claims."""
+
+import argparse
+import datetime as dt
+import json
+import os
+import signal
+import sys
+from pathlib import Path
+
+from . import core as c
+from . import verify
+
+BUCKET = "axon-aegis-telemetry-dev-200227355506"
+STATE = "__temporary__/raw-sensor-catchup/state/acme5-20261125"
+ROOT = STATE + "/checkpoints-v1"
+LATEST = ROOT + "/latest-complete.json"
+ACTIVE = ROOT + "/active.json"
+OPERATION = ROOT + "/operation.json"
+LOCAL = Path.home() / ".local/state/raw-sensor-catchup"
+SCOPE = {
+    "bucket": BUCKET,
+    "raw_root": "acme/acme5/20261125/raw_sensor",
+    "destination_root": "acme/acme5/20261125/compacted",
+    "state_prefix": STATE,
+    "first_date": "2026-11-25",
+}
+
+
+def read(client, key):
+    try:
+        response = client.get_object(Bucket=BUCKET, Key=key)
+    except Exception as exc:
+        if getattr(exc, "response", {}).get("Error", {}).get("Code") in {"NoSuchKey", "404"}:
+            return None, None
+        raise
+    return json.loads(response["Body"].read()), response["ETag"]
+
+
+def write(client, key, doc, *, etag=None, immutable=False):
+    body = (json.dumps(doc, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    if immutable:
+        old, _ = read(client, key)
+        if old is not None:
+            if old != doc:
+                raise RuntimeError(f"Preserve conflicting immutable S3 state: {key}")
+            return
+    condition = {"IfMatch": etag} if etag else {"IfNoneMatch": "*"}
+    client.put_object(Bucket=BUCKET, Key=key, Body=body,
+                      ContentType="application/json", **condition)
+
+
+def record_summary(client, attempt, command, text):
+    write(client, round_key(attempt, f"summaries/{command}-{c.uuid.uuid4().hex}.json"),
+          {"command": command, "summary": text}, immutable=True)
+
+
+def delete(client, key, etag):
+    if not etag:
+        raise RuntimeError("Conditional deletion requires an observed ownership ETag")
+    client.delete_object(Bucket=BUCKET, Key=key, IfMatch=etag)
+
+
+def identity():
+    """Opaque local owner identity; no hostnames/accounts are uploaded."""
+    LOCAL.mkdir(parents=True, exist_ok=True)
+    path = LOCAL / "owner-token"
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return path.read_text().strip()
+    with os.fdopen(fd, "w") as stream:
+        stream.write(c.uuid.uuid4().hex)
+    return path.read_text().strip()
+
+
+def portable(cfg):
+    return {k: v for k, v in cfg.items() if k not in {"repo", "spill_directory"}}
+
+
+def check_scope(cfg):
+    if any(cfg.get(k) != v for k, v in SCOPE.items()):
+        raise ValueError("Config differs from the approved checkpoint dataset/state scope")
+
+
+def hydrate(doc, repo):
+    check_scope(doc)
+    cfg = {**doc, "repo": str(repo), "spill_directory": str(LOCAL / "spill")}
+    path = LOCAL / "config-validation.json"
+    c.write_json(path, cfg)
+    return c.load_config(path)
+
+
+def signed(doc):
+    return {**doc, "checkpoint_digest": c.digest(doc)}
+
+
+def check_checkpoint(doc):
+    from raw_sensor_compact.contracts import CONTRACT_DIGEST, CONTRACT_ID
+
+    if (not isinstance(doc, dict) or doc.get("schema") != "catchup-checkpoint-v1"
+            or doc.get("checkpoint_digest") != c.digest({k: v for k, v in doc.items() if k != "checkpoint_digest"})
+            or doc.get("scope") != SCOPE or doc.get("state") != "verified"
+            or doc.get("contract_id") != CONTRACT_ID or doc.get("contract_digest") != CONTRACT_DIGEST):
+        raise RuntimeError("Checkpoint identity/scope/contract is invalid; stop for review")
+    c.hour_value(doc["cutoff_exclusive_utc"])
+    if (type(doc.get("round_hours")) is not int or doc["round_hours"] < 0
+            or type(doc.get("cumulative_hours")) is not int
+            or doc["cumulative_hours"] < doc["round_hours"]):
+        raise ValueError("Invalid checkpoint hour counts")
+    if not c.re.fullmatch(r"[A-Za-z0-9._-]{3,100}", doc["attempt_id"]):
+        raise ValueError("Invalid checkpoint attempt")
+    for totals in (doc["round_totals"], doc["cumulative_totals"]):
+        if set(totals) != set(verify.FIELDS) or any(type(v) is not int or v < 0 for v in totals.values()):
+            raise ValueError("Invalid checkpoint counts")
+        if totals["source_rows"] != totals["output_rows"]:
+            raise ValueError("Checkpoint reported rows differ")
+    return doc
+
+
+def latest(client):
+    pointer, etag = read(client, LATEST)
+    if pointer is None:
+        raise RuntimeError("No checkpoint anchor. After the old run finishes, use migrate --from-workdir PATH --workers-stopped")
+    key = pointer.get("checkpoint_key", "")
+    if not key.startswith(ROOT + "/rounds/") or not key.endswith("/complete.json"):
+        raise ValueError("Invalid latest checkpoint path")
+    doc, _ = read(client, key)
+    check_checkpoint(doc)
+    if pointer != pointer_for(doc):
+        raise ValueError("Latest pointer does not match its checkpoint")
+    return doc, etag
+
+
+def pointer_for(doc):
+    return {"schema": "catchup-latest-v1", "checkpoint_key": round_key(doc["attempt_id"], "complete.json"),
+            "checkpoint_digest": doc["checkpoint_digest"], "attempt_id": doc["attempt_id"],
+            "cutoff_exclusive_utc": doc["cutoff_exclusive_utc"]}
+
+
+def round_key(attempt, suffix):
+    if not c.re.fullmatch(r"[A-Za-z0-9._-]{3,100}", attempt):
+        raise ValueError("Invalid round identifier")
+    return f"{ROOT}/rounds/{attempt}/{suffix}"
+
+
+def owned(client):
+    active, etag = read(client, ACTIVE)
+    if not active:
+        raise RuntimeError("No active round. Next: prepare --latest-complete")
+    if active.get("owner") != identity():
+        raise RuntimeError(f"Another host owns round {active.get('attempt_id')}. Do not dispatch. Resume only after confirming its workers stopped.")
+    return active, etag
+
+
+def acquire(client, attempt, predecessor):
+    active = {"schema": "catchup-active-v1", "attempt_id": attempt, "owner": identity(),
+              "predecessor": predecessor, "created_utc": dt.datetime.now(c.UTC).isoformat()}
+    try:
+        write(client, ACTIVE, active)
+    except Exception as exc:
+        other, _ = read(client, ACTIVE)
+        if other:
+            raise RuntimeError(f"Another round is active: {other.get('attempt_id')}. Finish it or explicitly resume; no automatic takeover.") from exc
+        raise
+    return active
+
+
+def guard(client, command):
+    active, _ = owned(client)
+    operation = {"attempt_id": active["attempt_id"], "owner": identity(),
+                 "command": command, "token": c.uuid.uuid4().hex}
+    try:
+        write(client, OPERATION, operation)
+    except Exception as exc:
+        raise RuntimeError("Another command is running or was interrupted. Do not dispatch; use resume --workers-stopped only after confirming workers stopped.") from exc
+    # Close takeover races before doing work.
+    if owned(client)[0] != active:
+        raise RuntimeError("Round ownership changed during command admission")
+    return operation
+
+
+def unguard(client, operation):
+    current, etag = read(client, OPERATION)
+    if current != operation:
+        raise RuntimeError("Command ownership changed; preserve claim and stop")
+    delete(client, OPERATION, etag)
+
+
+def cache(client, active, repo):
+    config, _ = read(client, round_key(active["attempt_id"], "config.json"))
+    if not config:
+        raise RuntimeError("Round preparation interrupted before config publication. Explicit release is required; no output may have been dispatched.")
+    cfg = hydrate(config, repo)
+    if cfg["attempt_id"] != active["attempt_id"]:
+        raise ValueError("Active round config identity differs")
+    c.compactor_contract(cfg)
+    work = LOCAL / "rounds" / cfg["attempt_id"]
+    c.verify_workdir(work, cfg)
+    c.write_json(work / "config.json", cfg)
+    for suffix in ("inventory.json", "final-verification.json"):
+        key = (f"{STATE}/attempts/{cfg['attempt_id']}/inventory.json"
+               if suffix == "inventory.json" else round_key(cfg["attempt_id"], suffix))
+        doc, _ = read(client, key)
+        if doc is not None:
+            c.write_json(work / suffix, doc)
+    return cfg, work
+
+
+def validate_manifest(cfg, client, manifest):
+    baseline = manifest["checkpoint_baseline"]
+    if not baseline["checkpoint_key"].startswith(ROOT + "/rounds/"):
+        raise ValueError("Checkpoint reference outside canonical namespace")
+    doc, _ = read(client, baseline["checkpoint_key"])
+    check_checkpoint(doc)
+    if baseline != pointer_for(doc):
+        raise ValueError("Frozen immediate predecessor checkpoint differs")
+    if manifest["cutoff_exclusive_utc"] != cfg["end_exclusive_utc"]:
+        raise ValueError("Checkpoint round cutoff differs")
+    if manifest["catalog"] != c.compactor_contract(cfg):
+        raise ValueError("Checkpoint manifest source contract differs")
+    start, end = c.hour_value(doc["cutoff_exclusive_utc"]), c.hour_value(cfg["end_exclusive_utc"])
+    ids = []
+    for task in manifest["tasks"]:
+        tid = f"{task['date']}T{task['hour']:02d}"
+        stamp = dt.datetime.strptime(tid, "%Y%m%dT%H").replace(tzinfo=c.UTC)
+        if not start <= stamp < end or task["cutoff_exclusive_utc"] != cfg["end_exclusive_utc"]:
+            raise ValueError("Task outside new checkpoint interval")
+        ids.append(tid)
+    if ids != sorted(set(ids)):
+        raise ValueError("Duplicate/unordered checkpoint tasks")
+
+
+def inventory(cfg, client, work, predecessor):
+    saved, _ = read(client, f"{STATE}/attempts/{cfg['attempt_id']}/inventory.json")
+    if saved:
+        return c.load_manifest(cfg, work, client)
+    doc = c.inventory(cfg, client, start_exclusive_utc=predecessor["cutoff_exclusive_utc"])
+    doc.update(config_fingerprint=c.inventory_fingerprint(cfg),
+               effective_end_override=cfg["end_exclusive_utc"],
+               checkpoint_baseline=pointer_for(predecessor))
+    for task in doc["tasks"]:
+        task["output_families"] = doc["catalog"]["families"]
+    lister = c.bounded_destination_lister(client, cfg)
+    audit = c.audit_destination_routes(client, cfg, doc["catalog"]["families"], doc["tasks"], lister,
+                                      interval=(predecessor["cutoff_exclusive_utc"], cfg["end_exclusive_utc"]))
+    c.inspect_destinations(client, cfg, doc["catalog"], doc, lister, audit["outputs"], {})
+    doc["unknown_destination_routes"] = {k: v for k, v in audit.items() if k != "outputs"}
+    if any(audit[k] for k in ("unpartitioned_objects", "unknown_families", "invalid_routes", "orphan_hours")):
+        c.write_json(work / "inventory-blocked.json", doc)
+        write(client, round_key(cfg["attempt_id"], f"diagnostics/inventory-{c.uuid.uuid4().hex}.json"), doc, immutable=True)
+        raise RuntimeError("New interval contains unexpected existing output. Preserve it; inspect receipts before processing.")
+    conflicts = [t for t in doc["tasks"] if t["state"].startswith("blocked")]
+    if conflicts or doc.get("blocked") or doc.get("unknown_routes"):
+        c.write_json(work / "inventory-blocked.json", doc)
+        write(client, round_key(cfg["attempt_id"], f"diagnostics/inventory-{c.uuid.uuid4().hex}.json"), doc, immutable=True)
+        raise RuntimeError("New interval has blocked source/output hours. See S3 round diagnostics; no overwrite authorized.")
+    for task in doc["tasks"]:
+        task.pop("_inventory_outputs", None)
+    doc["catchup_tasks"] = [f"{t['date']}T{t['hour']:02d}" for t in doc["tasks"]]
+    doc["inventory_digest"] = c.digest([{k: v for k, v in t.items() if k not in {"state", "state_reason"}} for t in doc["tasks"]])
+    doc["manifest_digest"] = c.digest(doc)
+    write(client, f"{STATE}/attempts/{cfg['attempt_id']}/inventory.json", doc, immutable=True)
+    c.write_json(work / "inventory.json", doc)
+    return doc
+
+
+def checkpoint(cfg, report, predecessor, *, migration=False):
+    from raw_sensor_compact.contracts import CONTRACT_DIGEST, CONTRACT_ID
+
+    totals = report["totals"]
+    return signed({"schema": "catchup-checkpoint-v1", "scope": SCOPE, "state": "verified",
+        "attempt_id": cfg["attempt_id"], "cutoff_exclusive_utc": cfg["end_exclusive_utc"],
+        "start_exclusive_utc": predecessor["cutoff_exclusive_utc"] if predecessor else None,
+        "predecessor": pointer_for(predecessor) if predecessor else None,
+        "contract_id": CONTRACT_ID, "contract_digest": CONTRACT_DIGEST,
+        "implementation_commit": cfg["expected_commit"], "migration_anchor": migration,
+        "config_digest": c.digest(portable(cfg)),
+        "round_totals": totals, "cumulative_totals": {
+            f: totals[f] + (predecessor["cumulative_totals"][f] if predecessor else 0) for f in verify.FIELDS},
+        "round_hours": report["task_count"],
+        "cumulative_hours": report["task_count"] + (predecessor["cumulative_hours"] if predecessor else 0),
+        "manifest_digest": report["manifest_digest"], "verification_digest": c.digest(report)})
+
+
+def publish(client, cfg, report, predecessor, expected_etag, *, migration=False):
+    if not report["verified"] or report["errors"]:
+        raise RuntimeError("Cannot publish an unverified round")
+    if (report["attempt_id"] != cfg["attempt_id"]
+            or report["cutoff_exclusive_utc"] != cfg["end_exclusive_utc"]
+            or report["verified_tasks"] != report["task_count"]):
+        raise ValueError("Verification report does not certify the configured round")
+    doc = checkpoint(cfg, report, predecessor, migration=migration)
+    check_checkpoint(doc)
+    write(client, round_key(cfg["attempt_id"], "final-verification.json"), report, immutable=True)
+    write(client, round_key(cfg["attempt_id"], "complete.json"), doc, immutable=True)
+    record_summary(client, cfg["attempt_id"], "complete",
+                   f"GO complete: cutoff={doc['cutoff_exclusive_utc']} new_hours={doc['round_hours']} cumulative_hours={doc['cumulative_hours']}")
+    pointer, _ = read(client, LATEST)
+    if pointer != pointer_for(doc):
+        if predecessor is not None and pointer != pointer_for(predecessor):
+            raise RuntimeError("Latest checkpoint changed; do not regress history")
+        write(client, LATEST, pointer_for(doc), etag=expected_etag)
+    latest(client)  # Confirm readback before releasing the claim.
+    return doc
+
+
+def summary(doc, command):
+    pending = [t for t in doc["tasks"] if t.get("state") == "pending"]
+    return (f"GO {command}: round={doc['attempt_id']} interval=[{doc['checkpoint_baseline']['cutoff_exclusive_utc']},{doc['cutoff_exclusive_utc']})\n"
+            f"new_hours={len(doc['tasks'])} pending={len(pending)} pending_files={sum(t['source_files'] for t in pending)}; historical output not rescanned\n"
+            "Next: run; separate manual gate. S3 holds canonical state.")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--json", action="store_true")
+    commands = parser.add_subparsers(dest="command", required=True)
+    prep = commands.add_parser("prepare", help="discover latest checkpoint, claim round and inventory new hours")
+    cut = prep.add_mutually_exclusive_group(required=True)
+    cut.add_argument("--latest-complete", action="store_true")
+    cut.add_argument("--cutoff")
+    run = commands.add_parser("run", help="one manual batch, up to 24 new hours")
+    run.add_argument("--max-hours", type=int, default=24)
+    commands.add_parser("inventory", help="inspect/retry preparation of the active interval")
+    commands.add_parser("status", help="read-only active-round output census")
+    commands.add_parser("verify", help="verify new hours, publish checkpoint, release claim")
+    migrate = commands.add_parser("migrate", help="one-time verified legacy anchor; only after old run finishes")
+    migrate.add_argument("--from-workdir", type=Path, required=True)
+    migrate.add_argument("--workers-stopped", action="store_true", required=True)
+    for name in ("resume", "release"):
+        recover = commands.add_parser(name, help="explicit recovery; never automatic expiry")
+        recover.add_argument("--workers-stopped", action="store_true", required=True)
+    commands.add_parser("history", help="latest completed checkpoint; no historical scan")
+    audit = commands.add_parser("audit", help="explicit historical checkpoint/receipt/output audit; never admission for a new round")
+    audit.add_argument("--max-rounds", type=int, default=64)
+    args = parser.parse_args(argv)
+    operation = None
+    client = None
+    try:
+        from .cli import checkout
+
+        repo, contract = checkout()
+        c.prepare_process_env({"region": "us-east-1"})
+        _, client, _ = c.s3_client({"region": "us-east-1"})
+        if args.command == "status" and read(client, ACTIVE)[0] is None:
+            doc, _ = latest(client)
+            print(f"GO status: no active round; latest verified cutoff={doc['cutoff_exclusive_utc']}. Next: prepare --latest-complete.")
+            return 0
+        if args.command == "history":
+            doc, _ = latest(client)
+            print(json.dumps(doc, indent=2) if args.json else
+                  f"GO history: latest={doc['attempt_id']} cutoff={doc['cutoff_exclusive_utc']} verified_hours={doc['cumulative_hours']}")
+            return 0
+        if args.command == "audit":
+            if args.max_rounds < 1:
+                raise ValueError("max-rounds must be positive")
+            doc, _ = latest(client)
+            seen = set()
+            for _ in range(args.max_rounds):
+                check_checkpoint(doc)
+                if doc["attempt_id"] in seen:
+                    raise ValueError("Historical checkpoint cycle")
+                seen.add(doc["attempt_id"])
+                config, _ = read(client, round_key(doc["attempt_id"], "config.json"))
+                if c.digest(config) != doc["config_digest"]:
+                    raise ValueError("Historical config digest differs")
+                cfg = hydrate(config, repo)
+                manifest, _ = read(client, f"{STATE}/attempts/{doc['attempt_id']}/inventory.json")
+                report = verify.verify(
+                    cfg, LOCAL, client, manifest=manifest, baseline_check=False,
+                    destination_interval=(cfg["first_date"] + "T00:00:00Z", cfg["end_exclusive_utc"])
+                    if doc["migration_anchor"] else None,
+                )
+                if not report["verified"]:
+                    raise RuntimeError(f"Historical audit failed at {doc['attempt_id']}: {report['errors'][0]['error']}")
+                if not doc["predecessor"]:
+                    print(f"GO audit: {len(seen)} checkpoints and their output/receipts checked; no state changed.")
+                    return 0
+                binding = doc["predecessor"]
+                doc, _ = read(client, binding["checkpoint_key"])
+                check_checkpoint(doc)
+                if pointer_for(doc) != binding:
+                    raise ValueError("Historical predecessor binding differs")
+            raise RuntimeError("Historical audit reached max-rounds; increase the explicit bound to audit further")
+        if args.command in {"resume", "release"}:
+            active, etag = read(client, ACTIVE)
+            if not active:
+                op, op_etag = read(client, OPERATION)
+                if args.command == "release" and op:
+                    delete(client, OPERATION, op_etag)
+                    print("GO release: removed interrupted command guard; no active round or output deleted.")
+                    return 0
+                raise RuntimeError("No active claim to recover")
+            # Human must have stopped ALL old launcher/worker processes first.
+            op, op_etag = read(client, OPERATION)
+            recovery = {"command": args.command, "token": c.uuid.uuid4().hex}
+            # Fence new command admission while changing/removing the active claim.
+            write(client, OPERATION, recovery, etag=op_etag)
+            if args.command == "release":
+                delete(client, ACTIVE, etag)
+                print("GO release: claim removed; output/evidence retained. Next prepare will not overwrite partial output.")
+            else:
+                write(client, ACTIVE, {**active, "owner": identity()}, etag=etag)
+                print(f"GO resume: adopted {active['attempt_id']}; next: status (or inventory if preparation was interrupted).")
+            unguard(client, recovery)
+            return 0
+        if args.command == "migrate":
+            pointer, _ = read(client, LATEST)
+            if pointer:
+                raise RuntimeError("Migration already anchored. Use prepare --latest-complete")
+            work = args.from_workdir.expanduser().resolve()
+            cfg = c.load_config(work / "config.json")
+            check_scope(cfg)
+            report = json.loads((work / "final-verification.json").read_text())
+            if not report.get("verified") or report.get("errors"):
+                raise RuntimeError("Old round is not finally verified. Finish old verify before migration")
+            acquire(client, cfg["attempt_id"], None)
+            operation = guard(client, "migrate")
+            fresh = verify.verify(cfg, work, client)
+            for field in ("attempt_id", "manifest_digest", "inventory_digest", "cutoff_exclusive_utc", "tasks", "totals", "verified"):
+                if fresh.get(field) != report.get(field):
+                    raise RuntimeError(f"Migration saved/fresh evidence differs: {field}; finish the old round first")
+            write(client, round_key(cfg["attempt_id"], "config.json"), portable(cfg), immutable=True)
+            doc = publish(client, cfg, report, None, None, migration=True)
+        else:
+            if args.command == "prepare":
+                predecessor, previous_etag = latest(client)
+                now = dt.datetime.now(c.UTC)
+                cutoff = args.cutoff or (now - dt.timedelta(minutes=5)).replace(minute=0, second=0, microsecond=0).strftime("%Y-%m-%dT%H:00:00Z")
+                if not c.hour_value(predecessor["cutoff_exclusive_utc"]) < c.hour_value(cutoff) <= now - dt.timedelta(minutes=5):
+                    raise ValueError("No newly closed interval; cutoff must advance and be at least five minutes old")
+                previous_config, _ = read(client, round_key(predecessor["attempt_id"], "config.json"))
+                if not previous_config:
+                    raise RuntimeError("Previous checkpoint config is missing; stop for review")
+                if c.digest(previous_config) != predecessor["config_digest"]:
+                    raise ValueError("Previous config differs from checkpoint")
+                attempt = f"cp-{now:%Y%m%dT%H%M%SZ}-{c.uuid.uuid4().hex[:8]}"
+                config = {**previous_config, "attempt_id": attempt, "end_exclusive_utc": cutoff,
+                          "expected_commit": contract["commit"], "expected_branch": contract["branch"],
+                          "results_prefix": f"__temporary__/raw-sensor-catchup/results/{attempt}"}
+                cfg = hydrate(config, repo)
+                acquire(client, attempt, {"pointer": pointer_for(predecessor), "etag": previous_etag})
+                operation = guard(client, "prepare")
+                # Check latest didn't change between discovery and claim acquisition.
+                if latest(client)[0] != predecessor:
+                    raise RuntimeError("Latest checkpoint changed during preparation; stop and release this unstarted round")
+                write(client, round_key(attempt, "config.json"), portable(cfg), immutable=True)
+            else:
+                operation = guard(client, args.command)
+            active, _ = owned(client)
+            cfg, work = cache(client, active, repo)
+            binding = active["predecessor"]
+            predecessor, _ = read(client, binding["pointer"]["checkpoint_key"])
+            check_checkpoint(predecessor)
+            if pointer_for(predecessor) != binding["pointer"]:
+                raise ValueError("Active predecessor checkpoint binding differs")
+            if args.command in {"prepare", "inventory"}:
+                doc = inventory(cfg, client, work, predecessor)
+                record_summary(client, cfg["attempt_id"], args.command, summary(doc, args.command))
+                print(json.dumps(doc, indent=2) if args.json else summary(doc, args.command))
+                return 0
+            manifest = c.load_manifest(cfg, work, client)
+            if args.command == "run":
+                c.STOP_REQUESTED.clear()
+                for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                    signal.signal(sig, c.signal_handler)
+                result = c.run_tasks(cfg, client, None, manifest, work, "catchup", 4, args.max_hours)
+                write(client, round_key(cfg["attempt_id"], f"summaries/{c.uuid.uuid4().hex}.json"), result, immutable=True)
+                label = "NO GO" if result["failed"] else "INCOMPLETE" if result["remaining"] else "GO"
+                print(json.dumps(result, indent=2) if args.json else
+                      f"{label} run: completed={len(result['completed'])} remaining={len(result['remaining'])} failed={len(result['failed'])}\nNext: status; verify when all new hours are complete.")
+                return 0 if label == "GO" else 2
+            saved, _ = read(client, round_key(cfg["attempt_id"], "final-verification.json"))
+            report = saved if saved and args.command == "verify" else verify.verify(cfg, work, client, allow_pending=args.command == "status")
+            if saved and args.command == "verify":
+                if (saved.get("manifest_digest") != manifest["manifest_digest"]
+                        or saved.get("inventory_digest") != manifest["inventory_digest"]
+                        or saved.get("task_count") != len(manifest["tasks"])):
+                    raise ValueError("Saved verification is not bound to the active inventory")
+            if not report["verified"]:
+                pending = report.get("pending_tasks", [])
+                label = "GO" if args.command == "status" and report.get("ready_to_run") else "NO GO"
+                write(client, round_key(cfg["attempt_id"], f"diagnostics/{c.uuid.uuid4().hex}.json"), report, immutable=True)
+                reason = c.safe_text(report["errors"][0]["error"]) if report["errors"] else "none"
+                print(f"{label} {args.command}: verified={report.get('verified_tasks', 0)} pending={len(pending)} pending_files={sum(t['source_files'] for t in pending)} errors={len(report['errors'])}\nfirst_error={reason}\nNext: {'run' if label == 'GO' else 'stop; inspect S3 round diagnostics; no deletion authorized'}")
+                return 0 if label == "GO" else 2
+            if args.command == "status":
+                print(f"GO status: new_hours={report['task_count']} complete. Next: verify to publish checkpoint.")
+                return 0
+            doc = publish(client, cfg, report, predecessor, binding["etag"])
+        active, etag = owned(client)
+        delete(client, ACTIVE, etag)
+        unguard(client, operation)
+        operation = None
+        print(f"GO {args.command}: checkpoint published cutoff={doc['cutoff_exclusive_utc']} cumulative_hours={doc['cumulative_hours']}; claim released.")
+        return 0
+    except Exception as exc:
+        print(f"NO GO {args.command}: {c.safe_text(exc)}\nNo automatic takeover or deletion. Active claim is retained for explicit recovery.", file=sys.stderr)
+        return 2
+    finally:
+        if operation is not None:
+            # Normal command return/error releases dispatch guard, not round claim.
+            # Process termination/crash leaves the guard for explicit recovery.
+            try:
+                unguard(client, operation)
+            except Exception:
+                pass
