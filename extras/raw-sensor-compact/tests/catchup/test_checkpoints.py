@@ -2,6 +2,7 @@ import copy
 import datetime as dt
 import hashlib
 import io
+import json
 from unittest import mock
 
 import pytest
@@ -315,3 +316,71 @@ def test_progress_receipts_not_checkpointed_recommend_verify(tmp_path):
     assert not result["hours"][0]["checkpointed"]
     assert result["next_action"].startswith("verify")
     assert "R" in text
+
+
+@pytest.mark.parametrize("delay,accepted", [(0, True), (1, True), (5, True), (6, False), (3600, False)])
+def test_frozen_boundary_tolerance_and_automatic_investigation(tmp_path, delay, accepted):
+    s3 = ConditionalS3()
+    cfg, previous = anchor(s3)
+    cfg.update(attempt_id="cp-tolerance", end_exclusive_utc="2026-12-09T16:00:00Z",
+               boundary_tolerance_seconds=5)
+    key = source_key("20261209", hour=15)
+    s3.seed(key, size=10, modified=dt.datetime(2026, 12, 9, 16, tzinfo=c.UTC) + dt.timedelta(seconds=delay))
+    # Upload request metadata immediately before the boundary.
+    attempted = dt.datetime(2026, 12, 9, 15, 59, 59, tzinfo=c.UTC)
+    ticks = int((attempted - dt.datetime(1601, 1, 1, tzinfo=c.UTC)).total_seconds() * 10_000_000)
+    with (
+        mock.patch.object(c, "compactor_contract", return_value=contract()),
+        mock.patch.object(s3, "head_object", create=True,
+                          return_value={"Metadata": {"timestamp": str(ticks)}}) as head,
+        mock.patch.object(s3, "list_object_versions", create=True,
+                          return_value={"Versions": [{"Key": key}], "IsTruncated": False}) as versions,
+    ):
+        if not accepted:
+            with pytest.raises(RuntimeError, match="BLOCKED"):
+                p.inventory(cfg, s3, tmp_path, previous)
+            doc = json.loads((tmp_path / "inventory-blocked.json").read_text())
+        else:
+            doc = p.inventory(cfg, s3, tmp_path, previous)
+            assert doc["tasks"][0]["source_admission_deadline_utc"] == "2026-12-09T16:00:05Z"
+            # Rechecks use the same frozen tolerance, not the old round cutoff.
+            c.source_recheck_before(s3, cfg, doc["tasks"][0], doc["catalog"]["families"])
+            c.source_recheck(s3, cfg, doc["tasks"][0], doc["catalog"]["families"])
+            complete(s3, cfg, doc)
+            assert verify.verify(cfg, tmp_path, s3)["verified"]
+            s3.objects[key]["ETag"] = '"changed"'
+            with pytest.raises(RuntimeError, match="identity changed"):
+                c.source_recheck_before(s3, cfg, doc["tasks"][0], doc["catalog"]["families"])
+        if delay:
+            assert head.call_count == versions.call_count == 1
+            finding = doc["arrival_investigation"]["investigated"][0]
+            assert finding["accepted"] == accepted
+            assert "PUT crossing" in finding["interpretation"]
+            assert "computername" not in str(finding).lower()
+        else:
+            assert not head.called and not versions.called
+
+
+def test_boundary_investigation_is_bounded_and_failures_are_not_permission_to_write():
+    s3 = ConditionalS3()
+    cfg, _ = anchor(s3)
+    doc = {"boundary_arrivals": [{"task_id": "20261209T15", "family": "raw_process",
+        "key": f"synthetic-{n}.parquet", "last_modified": "2026-12-09T16:00:06Z",
+        "hour_end": "2026-12-09T16:00:00Z", "delay_seconds": 6, "accepted": False}
+        for n in range(12)]}
+    with mock.patch.object(s3, "head_object", create=True, side_effect=OSError("denied")) as head:
+        p.investigate_arrivals(cfg, s3, doc)
+    assert head.call_count == 5
+    assert doc["arrival_investigation"]["total"] == 12
+    assert doc["arrival_investigation"]["accepted"] == 0
+
+
+def test_active_config_without_tolerance_is_not_silently_upgraded(tmp_path):
+    s3 = ConditionalS3()
+    cfg, previous = anchor(s3)
+    cfg.update(attempt_id="cp-old-frozen", end_exclusive_utc="2026-12-09T16:00:00Z")
+    s3.seed(source_key("20261209", hour=15), size=10,
+            modified=dt.datetime(2026, 12, 9, 16, 0, 1, tzinfo=c.UTC))
+    with mock.patch.object(c, "compactor_contract", return_value=contract()):
+        with pytest.raises(RuntimeError, match="frozen exclusive cutoff"):
+            p.inventory(cfg, s3, tmp_path, previous)

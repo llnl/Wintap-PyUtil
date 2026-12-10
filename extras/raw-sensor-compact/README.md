@@ -65,9 +65,26 @@ the cutoff and inventories only new hours.
 The default interval is `[last checkpoint cutoff, floor(current UTC time, hour))`;
 `prepare` alone is sufficient (`--latest-complete` remains an optional alias).
 There is no five-minute delay. At 17:02 UTC the cutoff is 17:00, including the
-16:00–17:00 hour but excluding the current open hour. Source files modified after
-the frozen cutoff still block admission; the clock boundary does not prove uploads
-are settled. Explicit `--cutoff` may select an earlier closed boundary.
+16:00–17:00 hour but excluding the current open hour. The clock boundary does not
+prove uploads are settled; source admission uses the narrow allowance below.
+Explicit `--cutoff` may select an earlier closed boundary.
+New checkpoint rounds freeze a **five-second boundary tolerance**: an object's S3
+LastModified may be at most five seconds after its own partition's closing hour,
+not five seconds after an arbitrary later round cutoff. The processing interval
+is unchanged. Longer arrivals block with the hour and reason. Existing frozen
+round configurations without this option retain their previous strict behavior.
+
+Boundary arrivals automatically trigger read-only investigation of at most five
+objects (blocked/largest delays first): HEAD upload timestamp metadata and a bounded
+version listing (ten entries per object). The terminal shows up to three concise
+findings: family/hour, delay, accepted/blocked, S3/upload times, observed version
+count and cautious interpretation. Full findings and exact object keys are retained
+in the round inventory or diagnostics. Metadata/version permission failures are
+reported, never treated as acceptance. This is not proof of sensor behavior; clocks,
+retry bindings and version-list truncation limit inference. No machine-name metadata
+is copied into findings. No payload reads, remote changes or cleanup are performed.
+Source identity checks before/after processing use the same frozen deadline and
+still reject new/changed objects; tolerance is not a waiver of source immutability.
 GO prepare is now remote admission: next is run, not a separate required inventory
 command. Run remains one manual
 four-worker batch (up to 24 fresh hours); repeat manually after status review.

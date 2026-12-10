@@ -253,8 +253,14 @@ def load_config(path: Path) -> dict:
         "quiet_buffer_hours",
         "limits",
     }
-    if set(cfg) != required:
+    optional = {"boundary_tolerance_seconds"} if cfg.get("attempt_id", "").startswith("cp-") else set()
+    if set(cfg) - optional != required:
         raise ValueError("config has missing or unknown fields")
+    if "boundary_tolerance_seconds" in cfg and (
+        type(cfg["boundary_tolerance_seconds"]) is not int
+        or cfg["boundary_tolerance_seconds"] not in {0, 5}
+    ):
+        raise ValueError("boundary tolerance must be 0 or the approved 5 seconds")
     if any(
         not isinstance(cfg[key], str)
         for key in (
@@ -642,6 +648,7 @@ def inventory(
     task_map = {}
     unknown = []
     recent = []
+    boundary_arrivals = []
     blocked_hours = {}
     raw_root = cfg["raw_root"].rstrip("/")
     destination = cfg["destination_root"].rstrip("/")
@@ -926,11 +933,17 @@ def inventory(
             daily[day]["files"] += len(valid)
             daily[day]["bytes"] += sum(x["size"] for x in valid)
             daily[day]["hours"].add(hour)
-            if any(
-                dt.datetime.fromisoformat(x["last_modified"].replace("Z", "+00:00"))
-                > cutoff
-                for x in valid
-            ):
+            tolerance = cfg.get("boundary_tolerance_seconds", 0)
+            admission = hour_end + dt.timedelta(seconds=tolerance) if tolerance else cutoff
+            for obj in valid:
+                modified = dt.datetime.fromisoformat(obj["last_modified"].replace("Z", "+00:00"))
+                if tolerance and modified > hour_end:
+                    boundary_arrivals.append({"task_id": task_id, "family": family,
+                        "key": obj["key"], "size": obj["size"], "last_modified": obj["last_modified"],
+                        "hour_end": hour_end.isoformat().replace("+00:00", "Z"),
+                        "delay_seconds": (modified - hour_end).total_seconds(),
+                        "accepted": modified <= admission})
+            if any(dt.datetime.fromisoformat(x["last_modified"].replace("Z", "+00:00")) > admission for x in valid):
                 recent.append(task_id)
     limits = cfg["limits"]
     eligible = []
@@ -941,6 +954,8 @@ def inventory(
             continue
         if task_id in recent:
             blocked[task_id] = (
+                "source LastModified exceeds partition close + 5-second tolerance"
+                if cfg.get("boundary_tolerance_seconds") else
                 "source LastModified is newer than frozen exclusive cutoff"
             )
             continue
@@ -952,6 +967,9 @@ def inventory(
         task["source_files"] = n
         task["source_bytes"] = b
         task["cutoff_exclusive_utc"] = cutoff.isoformat().replace("+00:00", "Z")
+        if cfg.get("boundary_tolerance_seconds"):
+            end = dt.datetime.strptime(task_id, "%Y%m%dT%H").replace(tzinfo=UTC) + dt.timedelta(hours=1)
+            task["source_admission_deadline_utc"] = (end + dt.timedelta(seconds=cfg["boundary_tolerance_seconds"])).isoformat().replace("+00:00", "Z")
         task["source_digest"] = digest(
             {f: v["digest"] for f, v in sorted(task["families"].items())}
         )
@@ -959,6 +977,7 @@ def inventory(
     blocked.update(blocked_hours)
     return {
         "schema": "catchup-inventory-v1",
+        "boundary_arrivals": boundary_arrivals,
         "attempt_id": cfg["attempt_id"],
         "bucket": cfg["bucket"],
         "raw_root": raw_root,
@@ -2718,7 +2737,7 @@ def source_recheck(client, cfg, task, catalog_families=None):
                     "last_modified": lm.isoformat().replace("+00:00", "Z"),
                 }
             )
-            if lm > hour_value(task["cutoff_exclusive_utc"]):
+            if lm > hourless_datetime(task.get("source_admission_deadline_utc", task["cutoff_exclusive_utc"])):
                 raise RuntimeError(
                     "source LastModified moved beyond the frozen quiet cutoff"
                 )
@@ -2854,7 +2873,7 @@ def source_recheck_before(client, cfg, task, catalog_families=None):
             lm = dt.datetime.fromisoformat(row["last_modified"].replace("Z", "+00:00"))
             if type(row["size"]) is not int or row["size"] < 0 or not row["etag"]:
                 raise RuntimeError("pre-dispatch source identity is incomplete")
-            if lm > hour_value(task["cutoff_exclusive_utc"]):
+            if lm > hourless_datetime(task.get("source_admission_deadline_utc", task["cutoff_exclusive_utc"])):
                 raise RuntimeError(
                     "source LastModified moved beyond the frozen quiet cutoff"
                 )

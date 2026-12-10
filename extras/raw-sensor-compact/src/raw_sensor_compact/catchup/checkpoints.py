@@ -227,6 +227,11 @@ def validate_manifest(cfg, client, manifest):
         stamp = dt.datetime.strptime(tid, "%Y%m%dT%H").replace(tzinfo=c.UTC)
         if not start <= stamp < end or task["cutoff_exclusive_utc"] != cfg["end_exclusive_utc"]:
             raise ValueError("Task outside new checkpoint interval")
+        expected_deadline = (stamp + dt.timedelta(hours=1, seconds=cfg.get("boundary_tolerance_seconds", 0))).isoformat().replace("+00:00", "Z")
+        if cfg.get("boundary_tolerance_seconds") and task.get("source_admission_deadline_utc") != expected_deadline:
+            raise ValueError("Frozen source admission deadline differs from approved tolerance")
+        if not cfg.get("boundary_tolerance_seconds") and task.get("source_admission_deadline_utc"):
+            raise ValueError("Source admission deadline requires frozen tolerance configuration")
         ids.append(tid)
     if ids != sorted(set(ids)):
         raise ValueError("Duplicate/unordered checkpoint tasks")
@@ -240,6 +245,7 @@ def inventory(cfg, client, work, predecessor):
     doc.update(config_fingerprint=c.inventory_fingerprint(cfg),
                effective_end_override=cfg["end_exclusive_utc"],
                checkpoint_baseline=pointer_for(predecessor))
+    investigate_arrivals(cfg, client, doc)
     for task in doc["tasks"]:
         task["output_families"] = doc["catalog"]["families"]
     lister = c.bounded_destination_lister(client, cfg)
@@ -255,7 +261,11 @@ def inventory(cfg, client, work, predecessor):
     if conflicts or doc.get("blocked") or doc.get("unknown_routes"):
         c.write_json(work / "inventory-blocked.json", doc)
         write(client, round_key(cfg["attempt_id"], f"diagnostics/inventory-{c.uuid.uuid4().hex}.json"), doc, immutable=True)
-        raise RuntimeError("New interval has blocked source/output hours. See S3 round diagnostics; no overwrite authorized.")
+        reasons = [f"{tid}: {reason}" for tid, reason in sorted(doc.get("blocked", {}).items())[:3]]
+        reasons += [f"{t['date']}T{t['hour']:02d}: {t['state_reason']}" for t in conflicts[:3]]
+        details = "\n".join(arrival_summary(doc))
+        raise RuntimeError("New interval blocked: " + "; ".join(reasons or ["unknown source routes"]) +
+                           ("\n" + details if details else "") + "\nPreserve output; see S3 round diagnostics.")
     for task in doc["tasks"]:
         task.pop("_inventory_outputs", None)
     doc["catchup_tasks"] = [f"{t['date']}T{t['hour']:02d}" for t in doc["tasks"]]
@@ -264,6 +274,72 @@ def inventory(cfg, client, work, predecessor):
     write(client, f"{STATE}/attempts/{cfg['attempt_id']}/inventory.json", doc, immutable=True)
     c.write_json(work / "inventory.json", doc)
     return doc
+
+
+def filetime(value):
+    try:
+        return dt.datetime(1601, 1, 1, tzinfo=c.UTC) + dt.timedelta(microseconds=int(value) // 10)
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def investigate_arrivals(cfg, client, doc):
+    """Only exceptional arrivals trigger bounded read-only HEAD/version probes."""
+    arrivals = doc.get("boundary_arrivals", [])
+    ordered = sorted(arrivals, key=lambda r: (r["accepted"], -r["delay_seconds"], r["key"]))
+    findings = []
+    for row in ordered[:5]:
+        finding = {**row, "interpretation": "timing alone does not establish sensor failure"}
+        try:
+            head = client.head_object(Bucket=cfg["bucket"], Key=row["key"])
+            metadata = {k.lower(): v for k, v in head.get("Metadata", {}).items()}
+            attempted = filetime(metadata.get("timestamp"))
+            generated = filetime(row["key"].rsplit("+", 1)[-1].removesuffix(".parquet"))
+            finding["upload_timestamp_utc"] = attempted.isoformat() if attempted else None
+            finding["filename_timestamp_utc"] = generated.isoformat() if generated else None
+            modified = c.hourless_datetime(row["last_modified"])
+            if attempted:
+                finding["seconds_after_upload_timestamp"] = (modified - attempted).total_seconds()
+                if attempted <= c.hourless_datetime(row["hour_end"]) < modified:
+                    finding["interpretation"] = "upload metadata predates boundary; consistent with a PUT crossing the hour boundary (not proof)"
+                elif attempted > c.hourless_datetime(row["hour_end"]):
+                    finding["interpretation"] = "upload timestamp is after partition close; inspect retry/binding or clock behavior"
+            if head.get("LastModified") and head["LastModified"].isoformat() != modified.isoformat():
+                finding["interpretation"] = "object changed between listing and HEAD; source identity recheck must stop if changed"
+            try:
+                versions = client.list_object_versions(Bucket=cfg["bucket"], Prefix=row["key"], MaxKeys=10)
+                exact = [v for v in versions.get("Versions", []) if v["Key"] == row["key"]]
+                finding["observed_versions"] = len(exact)
+                finding["version_listing_truncated"] = versions.get("IsTruncated", False)
+                finding["delete_markers"] = sum(v["Key"] == row["key"] for v in versions.get("DeleteMarkers", []))
+            except Exception as exc:
+                finding["version_lookup_error"] = c.safe_text(exc)
+        except Exception as exc:
+            finding["metadata_lookup_error"] = c.safe_text(exc)
+        findings.append(finding)
+    doc["arrival_investigation"] = {"total": len(arrivals), "accepted": sum(r["accepted"] for r in arrivals),
+                                  "investigated": findings, "probe_limit": 5}
+
+
+def arrival_summary(doc):
+    investigation = doc.get("arrival_investigation", {})
+    if not investigation.get("total"):
+        return []
+    lines = [f"Boundary uploads: {investigation['total']} objects; {investigation['accepted']} within 5s; up to 5 investigated."]
+    for row in investigation["investigated"][:3]:
+        probe_notes = []
+        if row.get("metadata_lookup_error"):
+            probe_notes.append("metadata lookup failed")
+        if row.get("version_lookup_error"):
+            probe_notes.append("version lookup failed")
+        if row.get("version_listing_truncated"):
+            probe_notes.append("version listing truncated")
+        lines.append(f"{row['task_id']} {row['family']}: +{row['delay_seconds']:g}s, "
+                     f"{'accepted' if row['accepted'] else 'BLOCKED'}; S3={row['last_modified']}; "
+                     f"upload={row.get('upload_timestamp_utc') or 'unavailable'}; "
+                     f"versions={row.get('observed_versions', 'unavailable')}; {row['interpretation']}" +
+                     ("; " + "; ".join(probe_notes) if probe_notes else ""))
+    return lines
 
 
 def checkpoint(cfg, report, predecessor, *, migration=False):
@@ -310,7 +386,8 @@ def summary(doc, command):
     pending = [t for t in doc["tasks"] if t.get("state") == "pending"]
     return (f"GO {command}: round={doc['attempt_id']} interval=[{doc['checkpoint_baseline']['cutoff_exclusive_utc']},{doc['cutoff_exclusive_utc']})\n"
             f"new_hours={len(doc['tasks'])} pending={len(pending)} pending_files={sum(t['source_files'] for t in pending)}; historical output not rescanned\n"
-            "Next: run; separate manual gate. S3 holds canonical state.")
+            "Next: run; separate manual gate. S3 holds canonical state." +
+            ("\n" + "\n".join(arrival_summary(doc)) if arrival_summary(doc) else ""))
 
 
 def round_cutoff(previous, explicit=None, *, now=None):
@@ -555,6 +632,7 @@ def main(argv=None):
                     raise ValueError("Previous config differs from checkpoint")
                 attempt = f"cp-{now:%Y%m%dT%H%M%SZ}-{c.uuid.uuid4().hex[:8]}"
                 config = {**previous_config, "attempt_id": attempt, "end_exclusive_utc": cutoff,
+                          "boundary_tolerance_seconds": 5,
                           "expected_commit": contract["commit"], "expected_branch": contract["branch"],
                           "results_prefix": f"__temporary__/raw-sensor-catchup/results/{attempt}"}
                 cfg = hydrate(config, repo)
