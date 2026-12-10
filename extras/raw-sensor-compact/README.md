@@ -12,6 +12,49 @@ feature verification for exact scope and retained evidence.
 
 ### Human-driven catch-up rounds
 
+#### View-only compacted database
+
+From this directory, build a small local DuckDB catalog:
+
+```bash
+uv run --locked create-compact-db
+```
+
+Defaults: the ACME5 compacted prefix, local `acme5-raw-compacted.duckdb`, and a
+printed publication command targeting
+`s3://axon-aegis-transfer/databases/acme5-raw-compacted.duckdb`.
+Optional `--source-root`, `--output`, `--database-uri`, `--region`, and `--profile`
+override these. `--profile default` explicitly selects shared-file credentials;
+otherwise the builder uses DuckDB's credential chain.
+
+The command creates one view per available known top-level compacted family,
+reports absent families, and refuses existing local output or an empty catalog.
+It performs file discovery/schema binding, not row scans or compaction verification.
+Stored partition columns are read with `hive_partitioning=false`. No tables or
+credentials are embedded; build secrets are session-scoped. The file is checkpointed
+and closed before local publication. No S3 writes, catch-up claims, or changes to
+raw/compacted data are made. Upload is a separate printed `aws s3 cp` command:
+review its destination because it can replace an existing object. Prefer versioned
+catalog names if readers already have a catalog attached.
+
+Readers initialize their own credentials before attaching:
+
+```sql
+CREATE OR REPLACE SECRET compact_db_s3 (
+    TYPE S3, PROVIDER CREDENTIAL_CHAIN, REGION 'us-east-1'
+);
+ATTACH 's3://axon-aegis-transfer/databases/acme5-raw-compacted.duckdb'
+    AS raw (READ_ONLY);
+USE raw;
+SELECT * FROM raw_process LIMIT 10;
+```
+
+Readers need permissions for both the catalog object and underlying Parquet
+(including S3 listing for globs). Use DuckDB 2.x with the S3 extensions available.
+Views are live globs: new hours appear without rebuilding, but new families require
+a new catalog. This is not a certified snapshot and can expose an in-progress
+round's output. Schema compatibility remains the compacted contract's responsibility.
+
 #### S3 checkpoint workflow (new default)
 
 **Forgot where you left off?** Run this anytime, including during an active run:
