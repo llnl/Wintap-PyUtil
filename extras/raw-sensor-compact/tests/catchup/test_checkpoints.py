@@ -67,7 +67,7 @@ def report(cfg, hours=1):
 
 def anchor(s3):
     cfg = config()
-    cfg.update(bucket=p.BUCKET, attempt_id="cp-anchor", expected_commit="a" * 40, end_exclusive_utc="2026-12-09T15:00:00Z")
+    cfg.update(bucket=p.BUCKET, state_prefix=p.STATE, attempt_id="cp-anchor", expected_commit="a" * 40, end_exclusive_utc="2026-12-09T15:00:00Z")
     doc = p.publish(s3, cfg, report(cfg, 332), None, None, migration=True)
     p.write(s3, p.round_key(cfg["attempt_id"], "config.json"), p.portable(cfg), immutable=True)
     return cfg, doc
@@ -384,3 +384,123 @@ def test_active_config_without_tolerance_is_not_silently_upgraded(tmp_path):
     with mock.patch.object(c, "compactor_contract", return_value=contract()):
         with pytest.raises(RuntimeError, match="frozen exclusive cutoff"):
             p.inventory(cfg, s3, tmp_path, previous)
+
+
+def relocation_fixture(s3, *, deleted=True):
+    cfg = config()
+    cfg.update(bucket=p.BUCKET, state_prefix=p.LEGACY_STATE, attempt_id="cp-old-anchor",
+               expected_commit="a" * 40, end_exclusive_utc="2026-12-09T15:00:00Z")
+    saved_report = report(cfg, 332)
+    doc = p.checkpoint(cfg, saved_report, None, migration=True)
+    doc = p.signed({k: v for k, v in doc.items() if k != "checkpoint_digest"} | {"scope": p.LEGACY_SCOPE})
+    root = p.LEGACY_STATE + "/checkpoints-v1"
+    documents = {
+        root + "/latest-complete.json": p.pointer_for(doc),
+        root + f"/rounds/{cfg['attempt_id']}/complete.json": doc,
+        root + f"/rounds/{cfg['attempt_id']}/config.json": p.portable(cfg),
+        root + f"/rounds/{cfg['attempt_id']}/final-verification.json": saved_report,
+        p.LEGACY_STATE + f"/attempts/{cfg['attempt_id']}/inventory.json": {"synthetic": True},
+        p.LEGACY_STATE + "/receipts/20261209/hour-14.json": {"synthetic": True},
+    }
+    bodies = {key: json.dumps(value).encode() for key, value in documents.items()}
+    stamp = dt.datetime(2026, 12, 11, 15, 0, 21, tzinfo=c.UTC)
+    versions = [{"Key": key, "VersionId": "version", "IsLatest": not deleted,
+                 "LastModified": stamp - dt.timedelta(hours=1)} for key in bodies]
+    markers = [{"Key": key, "VersionId": "delete", "IsLatest": True, "LastModified": stamp}
+               for key in bodies] if deleted else []
+    # A previously released claim must never be resurrected, even in the window.
+    markers.append({"Key": root + "/active.json", "VersionId": "delete", "IsLatest": True, "LastModified": stamp})
+    versions.append({"Key": root + "/active.json", "VersionId": "old", "IsLatest": False, "LastModified": stamp})
+    original_get = s3.get_object
+
+    def get(**kwargs):
+        if "VersionId" in kwargs:
+            return {"Body": io.BytesIO(bodies[kwargs["Key"]])}
+        return original_get(**kwargs)
+
+    paginator = mock.Mock()
+    paginator.paginate.return_value = [{"Versions": versions, "DeleteMarkers": markers}]
+    return bodies, doc, get, paginator
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_relocate_state_exact_bytes_no_claims_pointer_last_and_restart(deleted):
+    s3 = ConditionalS3()
+    bodies, doc, get, paginator = relocation_fixture(s3, deleted=deleted)
+    window = {"deleted_after": "2026-12-11T15:00:00Z", "deleted_before": "2026-12-11T15:01:00Z"} if deleted else {}
+    with mock.patch.object(s3, "get_object", side_effect=get), mock.patch.object(s3, "get_paginator", create=True, return_value=paginator):
+        result = p.relocate_state(s3, **window)
+        assert result["copied"] == len(bodies)
+        assert s3.puts[-1]["Key"] == p.LATEST
+        assert p.latest(p.StateClient(s3))[0] == doc
+        for key, body in bodies.items():
+            destination = p.STATE + key[len(p.LEGACY_STATE):]
+            assert s3.get_object(Bucket=p.BUCKET, Key=destination)["Body"].read() == body
+        result = p.relocate_state(s3, **window)
+        assert result["copied"] == 0 and result["unchanged"] == len(bodies)
+    assert p.ACTIVE not in s3.objects and p.OPERATION not in s3.objects
+    assert all(item["Key"].startswith(p.STATE + "/") for item in s3.puts)
+
+
+def test_relocation_requires_window_for_deletions_and_preserves_conflicts():
+    s3 = ConditionalS3()
+    _, _, get, paginator = relocation_fixture(s3)
+    with mock.patch.object(s3, "get_object", side_effect=get), mock.patch.object(s3, "get_paginator", create=True, return_value=paginator):
+        with pytest.raises(RuntimeError, match="recoverable legacy pointer"):
+            p.relocate_state(s3)
+        p.write(s3, p.LATEST, {"unrelated": "preserve"})
+        with pytest.raises(RuntimeError, match="conflicting durable"):
+            p.relocate_state(s3, deleted_after="2026-12-11T15:00:00Z", deleted_before="2026-12-11T15:01:00Z")
+        assert p.read(s3, p.LATEST)[0] == {"unrelated": "preserve"}
+
+
+def test_legacy_logical_state_access_is_redirected_only_for_canonical_bucket():
+    s3 = mock.Mock()
+    client = p.StateClient(s3)
+    client.get_object(Bucket=p.BUCKET, Key=p.LEGACY_STATE + "/receipts/example.json")
+    s3.get_object.assert_called_once_with(Bucket=p.BUCKET, Key=p.STATE + "/receipts/example.json")
+    client.get_object(Bucket=p.BUCKET, Key=p.SCOPE["destination_root"] + "/example.parquet")
+    assert s3.get_object.call_args.kwargs["Key"].startswith(p.SCOPE["destination_root"])
+
+
+def test_relocation_blocks_active_claim_before_version_scan():
+    s3 = ConditionalS3()
+    p.write(s3, p.ACTIVE, {"attempt_id": "cp-running"})
+    with pytest.raises(RuntimeError, match="claim exists"):
+        p.relocate_state(s3)
+
+
+def test_relocation_rejects_corrupt_checkpoint_before_writing():
+    s3 = ConditionalS3()
+    bodies, doc, get, paginator = relocation_fixture(s3)
+    key = p.pointer_for(doc)["checkpoint_key"]
+    damaged = json.loads(bodies[key])
+    damaged["cumulative_hours"] += 1
+    bodies[key] = json.dumps(damaged).encode()
+    with mock.patch.object(s3, "get_object", side_effect=get), mock.patch.object(s3, "get_paginator", create=True, return_value=paginator):
+        with pytest.raises(RuntimeError, match="invalid"):
+            p.relocate_state(s3, deleted_after="2026-12-11T15:00:00Z", deleted_before="2026-12-11T15:01:00Z")
+    assert not s3.puts
+
+
+def test_new_round_after_relocated_checkpoint_only_uses_durable_state(tmp_path):
+    s3 = ConditionalS3()
+    _, previous, get, paginator = relocation_fixture(s3)
+    with mock.patch.object(s3, "get_object", side_effect=get), mock.patch.object(s3, "get_paginator", create=True, return_value=paginator):
+        p.relocate_state(s3, deleted_after="2026-12-11T15:00:00Z", deleted_before="2026-12-11T15:01:00Z")
+    client = p.StateClient(s3)
+    _, etag = p.latest(client)
+    cfg = config()
+    cfg.update(bucket=p.BUCKET, state_prefix=p.STATE, results_prefix=p.TEMP + "/results/cp-new",
+               attempt_id="cp-new", expected_commit="a" * 40, end_exclusive_utc="2026-12-09T16:00:00Z")
+    s3.seed(source_key("20261209", hour=15), modified=dt.datetime(2026, 12, 9, 15, tzinfo=c.UTC))
+    with mock.patch.object(c, "compactor_contract", return_value=contract()):
+        manifest = p.inventory(cfg, client, tmp_path, previous)
+        complete(s3, cfg, manifest)
+        verified = verify.verify(cfg, tmp_path, client)
+        assert verified["verified"], verified["errors"]
+        current = p.publish(client, cfg, verified, previous, etag)
+    assert current["cumulative_hours"] == previous["cumulative_hours"] + 1
+    assert current["predecessor"] == p.pointer_for(previous)
+    assert p.latest(client)[0] == current
+    assert all(not entry["Key"].startswith("__temporary__/") for entry in s3.puts)

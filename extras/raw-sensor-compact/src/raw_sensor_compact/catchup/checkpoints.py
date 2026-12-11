@@ -13,7 +13,10 @@ from . import core as c
 from . import verify
 
 BUCKET = "axon-aegis-telemetry-dev-200227355506"
-STATE = "__temporary__/raw-sensor-catchup/state/acme5-20261125"
+LEGACY_STATE = "__temporary__/raw-sensor-catchup/state/acme5-20261125"
+DATASET = "acme/acme5/20261125"
+STATE = DATASET + "/compaction-state"
+TEMP = DATASET + "/compaction-tmp"
 ROOT = STATE + "/checkpoints-v1"
 LATEST = ROOT + "/latest-complete.json"
 ACTIVE = ROOT + "/active.json"
@@ -26,6 +29,110 @@ SCOPE = {
     "state_prefix": STATE,
     "first_date": "2026-11-25",
 }
+LEGACY_SCOPE = {**SCOPE, "state_prefix": LEGACY_STATE}
+
+
+class StateClient:
+    """Relocated legacy documents retain original bytes/digests and logical paths."""
+
+    def __init__(self, client):
+        self.client = client
+
+    def __getattr__(self, name):
+        method = getattr(self.client, name)
+
+        def call(**kwargs):
+            if kwargs.get("Bucket") == BUCKET:
+                for field in ("Key", "Prefix"):
+                    value = kwargs.get(field, "")
+                    if value.startswith(LEGACY_STATE + "/"):
+                        kwargs[field] = STATE + value[len(LEGACY_STATE):]
+            return method(**kwargs)
+
+        return call
+
+
+def relocate_state(client, *, deleted_after=None, deleted_before=None):
+    """Copy canonical state bytes only; never resurrect claims or modify sources."""
+    if bool(deleted_after) != bool(deleted_before):
+        raise ValueError("Supply both deletion-window bounds or neither")
+    start = c.hourless_datetime(deleted_after) if deleted_after else None
+    end = c.hourless_datetime(deleted_before) if deleted_before else None
+    if start and (start.utcoffset() != dt.timedelta(0) or end.utcoffset() != dt.timedelta(0) or start >= end):
+        raise ValueError("Deletion window must be an increasing explicit UTC interval")
+    legacy_root = LEGACY_STATE + "/checkpoints-v1"
+    excluded = {legacy_root + "/active.json", legacy_root + "/operation.json"}
+    for key in (*excluded, ACTIVE, OPERATION):
+        if read(client, key)[0] is not None:
+            raise RuntimeError("Active/command claim exists; stop workers and explicitly release before relocation")
+    versions = {}
+    for page in client.get_paginator("list_object_versions").paginate(Bucket=BUCKET, Prefix=LEGACY_STATE + "/"):
+        for field in ("Versions", "DeleteMarkers"):
+            for entry in page.get(field, []):
+                versions.setdefault(entry["Key"], []).append({**entry, "deleted": field == "DeleteMarkers"})
+    selected = {}
+    for key, entries in versions.items():
+        if key in excluded:
+            continue
+        current = next((entry for entry in entries if entry["IsLatest"]), None)
+        if not current:
+            raise RuntimeError("Version listing omitted latest identity")
+        if current["deleted"]:
+            if not start or not start <= current["LastModified"] < end:
+                continue
+            candidates = [entry for entry in entries if not entry["deleted"] and entry["LastModified"] <= current["LastModified"]]
+            if not candidates:
+                raise RuntimeError(f"Deleted state has no retained version: {key}")
+            current = max(candidates, key=lambda entry: entry["LastModified"])
+        selected[key] = current
+    legacy_latest = legacy_root + "/latest-complete.json"
+    if legacy_latest not in selected:
+        raise RuntimeError("No recoverable legacy pointer; specify the confirmed deletion window")
+    bodies = {}
+
+    def body(key):
+        if key not in selected:
+            raise RuntimeError(f"Referenced state missing/outside recovery window: {key}")
+        if key not in bodies:
+            bodies[key] = client.get_object(Bucket=BUCKET, Key=key, VersionId=selected[key]["VersionId"])["Body"].read()
+        return bodies[key]
+
+    pointer = json.loads(body(legacy_latest))
+    checkpoint_key = pointer.get("checkpoint_key", "")
+    if not checkpoint_key.startswith(legacy_root + "/rounds/") or not checkpoint_key.endswith("/complete.json"):
+        raise ValueError("Legacy pointer outside relocation scope")
+    doc = json.loads(body(checkpoint_key))
+    check_checkpoint(doc)
+    if doc["scope"] != LEGACY_SCOPE or pointer != pointer_for(doc):
+        raise ValueError("Legacy pointer/checkpoint binding differs")
+    round_root = legacy_root + "/rounds/" + doc["attempt_id"]
+    cfg = json.loads(body(round_root + "/config.json"))
+    report = json.loads(body(round_root + "/final-verification.json"))
+    if c.digest(cfg) != doc["config_digest"] or c.digest(report) != doc["verification_digest"]:
+        raise ValueError("Legacy config/verification digest differs")
+    check_scope(cfg)
+    body(LEGACY_STATE + "/attempts/" + doc["attempt_id"] + "/inventory.json")
+    copied = unchanged = 0
+    # Pointer goes last. Partial relocation is restartable; conflicting bytes stop.
+    for key in sorted(selected, key=lambda key: (key == legacy_latest, key)):
+        destination = STATE + key[len(LEGACY_STATE):]
+        data = body(key)
+        try:
+            old = client.get_object(Bucket=BUCKET, Key=destination)["Body"].read()
+        except Exception as exc:
+            if getattr(exc, "response", {}).get("Error", {}).get("Code") not in {"NoSuchKey", "404"}:
+                raise
+            old = None
+        if old is not None:
+            if old != data:
+                raise RuntimeError(f"Preserve conflicting durable state: {destination}")
+            unchanged += 1
+        else:
+            client.put_object(Bucket=BUCKET, Key=destination, Body=data,
+                              ContentType="application/json", IfNoneMatch="*")
+            copied += 1
+    latest(StateClient(client))
+    return {"copied": copied, "unchanged": unchanged, "cutoff": doc["cutoff_exclusive_utc"]}
 
 
 def read(client, key):
@@ -80,7 +187,7 @@ def portable(cfg):
 
 
 def check_scope(cfg):
-    if any(cfg.get(k) != v for k, v in SCOPE.items()):
+    if {k: cfg.get(k) for k in SCOPE} not in (SCOPE, LEGACY_SCOPE):
         raise ValueError("Config differs from the approved checkpoint dataset/state scope")
 
 
@@ -101,7 +208,7 @@ def check_checkpoint(doc):
 
     if (not isinstance(doc, dict) or doc.get("schema") != "catchup-checkpoint-v1"
             or doc.get("checkpoint_digest") != c.digest({k: v for k, v in doc.items() if k != "checkpoint_digest"})
-            or doc.get("scope") != SCOPE or doc.get("state") != "verified"
+            or doc.get("scope") not in (SCOPE, LEGACY_SCOPE) or doc.get("state") != "verified"
             or doc.get("contract_id") != CONTRACT_ID or doc.get("contract_digest") != CONTRACT_DIGEST):
         raise RuntimeError("Checkpoint identity/scope/contract is invalid; stop for review")
     c.hour_value(doc["cutoff_exclusive_utc"])
@@ -122,9 +229,9 @@ def check_checkpoint(doc):
 def latest(client):
     pointer, etag = read(client, LATEST)
     if pointer is None:
-        raise RuntimeError("No checkpoint anchor. After the old run finishes, use migrate --from-workdir PATH --workers-stopped")
+        raise RuntimeError("No durable checkpoint anchor. For existing/deleted temporary-prefix state use relocate-state --workers-stopped (explicit deletion window for recovery). Use migrate only for an unanchored legacy workdir.")
     key = pointer.get("checkpoint_key", "")
-    if not key.startswith(ROOT + "/rounds/") or not key.endswith("/complete.json"):
+    if not any(key.startswith(root + "/rounds/") for root in (ROOT, LEGACY_STATE + "/checkpoints-v1")) or not key.endswith("/complete.json"):
         raise ValueError("Invalid latest checkpoint path")
     doc, _ = read(client, key)
     check_checkpoint(doc)
@@ -134,7 +241,8 @@ def latest(client):
 
 
 def pointer_for(doc):
-    return {"schema": "catchup-latest-v1", "checkpoint_key": round_key(doc["attempt_id"], "complete.json"),
+    key = doc["scope"]["state_prefix"] + f"/checkpoints-v1/rounds/{doc['attempt_id']}/complete.json"
+    return {"schema": "catchup-latest-v1", "checkpoint_key": key,
             "checkpoint_digest": doc["checkpoint_digest"], "attempt_id": doc["attempt_id"],
             "cutoff_exclusive_utc": doc["cutoff_exclusive_utc"]}
 
@@ -210,7 +318,7 @@ def cache(client, active, repo):
 
 def validate_manifest(cfg, client, manifest):
     baseline = manifest["checkpoint_baseline"]
-    if not baseline["checkpoint_key"].startswith(ROOT + "/rounds/"):
+    if not any(baseline["checkpoint_key"].startswith(root + "/rounds/") for root in (ROOT, LEGACY_STATE + "/checkpoints-v1")):
         raise ValueError("Checkpoint reference outside canonical namespace")
     doc, _ = read(client, baseline["checkpoint_key"])
     check_checkpoint(doc)
@@ -520,6 +628,10 @@ def main(argv=None):
     for name in ("resume", "release"):
         recover = commands.add_parser(name, help="explicit recovery; never automatic expiry")
         recover.add_argument("--workers-stopped", action="store_true", required=True)
+    relocate = commands.add_parser("relocate-state", help="explicit one-time durable relocation/recovery; no telemetry changes")
+    relocate.add_argument("--workers-stopped", action="store_true", required=True)
+    relocate.add_argument("--deleted-after", help="inclusive UTC deletion-window start")
+    relocate.add_argument("--deleted-before", help="exclusive UTC deletion-window end")
     commands.add_parser("history", help="latest completed checkpoint; no historical scan")
     quick = commands.add_parser("progress", help="fast whereabouts and hourly receipt bar; no raw/output scans")
     quick.add_argument("--hours", type=int, default=24, help="recent closed UTC hours, 1-96 (default 24)")
@@ -534,12 +646,18 @@ def main(argv=None):
         if args.command == "progress":
             c.prepare_process_env({"region": "us-east-1"})
             _, client, _ = c.s3_client({"region": "us-east-1"})
+            client = StateClient(client)
             result, text = progress(client, hours=args.hours)
             print(json.dumps(result, indent=2) if args.json else text)
             return 0
         repo, contract = checkout()
         c.prepare_process_env({"region": "us-east-1"})
         _, client, _ = c.s3_client({"region": "us-east-1"})
+        if args.command == "relocate-state":
+            result = relocate_state(client, deleted_after=args.deleted_after, deleted_before=args.deleted_before)
+            print(f"GO relocate-state: copied={result['copied']} unchanged={result['unchanged']} cutoff={result['cutoff']}; durable state={STATE}. Next: progress, then prepare. No claims or telemetry restored.")
+            return 0
+        client = StateClient(client)
         if args.command == "status" and read(client, ACTIVE)[0] is None:
             doc, _ = latest(client)
             print(f"GO status: no active round; latest verified cutoff={doc['cutoff_exclusive_utc']}. Next: prepare --latest-complete.")
@@ -632,9 +750,10 @@ def main(argv=None):
                     raise ValueError("Previous config differs from checkpoint")
                 attempt = f"cp-{now:%Y%m%dT%H%M%SZ}-{c.uuid.uuid4().hex[:8]}"
                 config = {**previous_config, "attempt_id": attempt, "end_exclusive_utc": cutoff,
+                          "state_prefix": STATE,
                           "boundary_tolerance_seconds": 5,
                           "expected_commit": contract["commit"], "expected_branch": contract["branch"],
-                          "results_prefix": f"__temporary__/raw-sensor-catchup/results/{attempt}"}
+                          "results_prefix": f"{TEMP}/results/{attempt}"}
                 cfg = hydrate(config, repo)
                 acquire(client, attempt, {"pointer": pointer_for(predecessor), "etag": previous_etag})
                 operation = guard(client, "prepare")
@@ -692,7 +811,7 @@ def main(argv=None):
         print(f"GO {args.command}: checkpoint published cutoff={doc['cutoff_exclusive_utc']} cumulative_hours={doc['cumulative_hours']}; claim released.")
         return 0
     except Exception as exc:
-        print(f"NO GO {args.command}: {c.safe_text(exc)}\nNo automatic takeover or deletion. Active claim is retained for explicit recovery.", file=sys.stderr)
+        print(f"NO GO {args.command}: {c.safe_text(exc)}\nAny existing active claim is retained; no automatic takeover or deletion.", file=sys.stderr)
         return 2
     finally:
         if operation is not None:

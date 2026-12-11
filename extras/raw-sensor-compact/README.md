@@ -63,6 +63,48 @@ round's output. Schema compatibility remains the compacted contract's responsibi
 
 #### S3 checkpoint workflow (new default)
 
+**Dataset-local state layout (persistent versus disposable):**
+
+```text
+acme/acme5/20261125/
+  raw_sensor/          original telemetry (retained)
+  compacted/           compacted Parquet (retained)
+  compaction-state/    DURABLE checkpoints, configs, inventories, receipts,
+                       batches, verification, diagnostics and summaries
+  compaction-tmp/      disposable new-round results/progress artifacts
+```
+
+Never clean `compaction-state/`. Local cache/spill remains reconstructable scratch
+under `~/.local/state/raw-sensor-catchup/`. New rounds no longer write state or
+results under bucket-level `__temporary__/`.
+
+**One-time relocation after the confirmed December 11 cleanup:** stop all old
+launchers/workers, update the clean checkout, then run:
+
+```bash
+uv run --locked raw-sensor-catchup relocate-state --workers-stopped \
+  --deleted-after 2026-12-11T15:00:00Z \
+  --deleted-before 2026-12-11T15:01:00Z
+uv run --locked raw-sensor-catchup progress
+uv run --locked raw-sensor-catchup prepare
+```
+
+For intact legacy state, omit the deletion-window arguments. Relocation reads
+legacy S3 versions, copies current objects or versions hidden by delete markers
+**only within the explicit window**, excludes active/operation claims, verifies
+the latest checkpoint/config/verification bindings and publishes the pointer last.
+Conflicting destination bytes stop rather than overwrite; identical partial copies
+are restartable. No source/output listing, telemetry changes, legacy-prefix writes
+or deletes occur. Requires `s3:ListBucketVersions`, `s3:GetObjectVersion` and write
+access to the durable prefix. Missing retained versions block recovery.
+
+Historical objects are copied byte-for-byte: their logical old scope/paths and
+digests remain intact. The checkpoint CLI transparently redirects legacy state
+references to the durable prefix, never falling back to the old location. New
+round configs use the new scope. Run only the updated checkpoint launcher; an old
+checkout or explicit `--workdir` launcher does not share the new claims. Do not
+automatically restore claim markers or infer takeover from elapsed time.
+
 **Forgot where you left off?** Run this anytime, including during an active run:
 
 ```bash
